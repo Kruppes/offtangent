@@ -224,4 +224,38 @@ describe('TaskRunner wrap-up + handoff (W5)', () => {
     )
     expect(block.split('\n').length).toBeLessThanOrEqual(10)
   })
+
+  it('asks the task to finish the whole request and names the allowed early exits', async () => {
+    const { Agent } = await import('@earendil-works/pi-agent-core')
+    await startTask(45)
+    const calls = (Agent as unknown as { mock: { calls: Array<[{ initialState: { systemPrompt: string } }]> } }).mock.calls
+    const systemPrompt = calls[calls.length - 1][0].initialState.systemPrompt
+    const start = systemPrompt.indexOf('<finishing_work>')
+    const end = systemPrompt.indexOf('</finishing_work>')
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const block = systemPrompt.slice(start, end)
+    expect(block).toContain('Carry the task through to the end')
+    // The early exits stay compatible with questions, confirmations and wrap-up.
+    expect(block).toContain('STATUS: question')
+    expect(block).toMatch(/risky or irreversible/)
+    expect(block).toContain('<time_budget_warning>')
+    expect(block).toContain('HANDOFF')
+    // Expected or baseline failures and external blockers are reported, not retried.
+    expect(block).toMatch(/already occur on the baseline/)
+    expect(block).toMatch(/external blockers you cannot remove/)
+    expect(block).toMatch(/has not been explicitly authorised/)
+    expect(block).toContain('STATUS: silent')
+    // No new absolute prohibitions (Fable 5.2 guide: accumulated never-rules hurt).
+    expect(block).not.toMatch(/\bnever\b/i)
+    // Static text: no budget minutes or other per-run data in the block.
+    expect(block).not.toContain('45')
+    // Sits before the final STATUS format so that format stays last.
+    expect(systemPrompt.indexOf('Your final message MUST follow')).toBeGreaterThan(end)
+  })
+
+  it('leaves the lean_local worker prompt without the finishing block (own contract)', async () => {
+    const { LEAN_SYSTEM_PROMPT } = await import('./lean-worker-profile.js')
+    expect(LEAN_SYSTEM_PROMPT).not.toContain('<finishing_work>')
+  })
 })

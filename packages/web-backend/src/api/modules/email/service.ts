@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream'
 import {
   countEmailSendLog,
   createEmailAccount,
@@ -9,18 +10,24 @@ import {
   getEmailSendLogEntry,
   listEmailAccounts,
   listEmailSendLog,
+  listEmailSendLogEdits,
+  openVerifiedFrozenEmailAttachment,
   updateEmailAccount,
 } from '@axiom/core'
 import type {
   CreateEmailAccountInput,
   Database,
   EmailApprovalDecider,
+  EmailApprovalDecisionOptions,
+  EmailApprovalRetryOptions,
+  EmailApprovalEditInput,
   EmailApprovalErrorCode,
   EmailApprovalResult,
   EmailClientAccount,
   EmailConnectionTestResult,
   EmailFolder,
   EmailProtocol,
+  EmailSendLogEdit,
   EmailSendLogEntry,
   ListEmailSendLogOptions,
   SafeEmailAccount,
@@ -58,9 +65,26 @@ export class EmailApprovalError extends Error {
     readonly code: Exclude<EmailApprovalErrorCode, 'not_found'>,
     message: string,
     readonly entry: EmailSendLogEntry | null,
+    readonly violations?: unknown[],
   ) {
     super(message)
   }
+}
+
+/** The attachment is not one of this entry's frozen copies, or failed its hash check. */
+export class EmailAttachmentUnavailableError extends Error {
+  constructor(message: string, readonly integrity: boolean) {
+    super(message)
+  }
+}
+
+export interface EmailApprovalAttachmentFile {
+  filename: string
+  contentType: string | undefined
+  sha256: string
+  size: number
+  /** Verified bytes of the frozen copy, read from the same descriptor that was hashed. */
+  stream: Readable
 }
 
 export interface EmailSendLogPage {
@@ -84,9 +108,25 @@ export interface EmailService {
   listFolders: (input: EmailConnectionInput) => Promise<EmailFolder[]>
   listSendLog: (options: ListEmailSendLogOptions) => EmailSendLogPage
   getSendLogEntry: (id: string) => EmailSendLogEntry
-  approveSendLogEntry: (id: string, decider: EmailApprovalDecider) => Promise<EmailSendLogEntry>
+  getSendLogEdits: (id: string) => EmailSendLogEdit[]
+  getSendLogAttachment: (id: string, index: number) => Promise<EmailApprovalAttachmentFile>
+  editSendLogEntry: (
+    id: string,
+    changes: EmailApprovalEditInput,
+    editor: EmailApprovalDecider,
+    expectedRevision: number,
+  ) => Promise<EmailSendLogEntry>
+  approveSendLogEntry: (
+    id: string,
+    decider: EmailApprovalDecider,
+    options?: EmailApprovalDecisionOptions,
+  ) => Promise<EmailSendLogEntry>
   rejectSendLogEntry: (id: string, decider: EmailApprovalDecider) => Promise<EmailSendLogEntry>
-  retrySendLogEntry: (id: string, decider: EmailApprovalDecider) => Promise<EmailSendLogEntry>
+  retrySendLogEntry: (
+    id: string,
+    decider: EmailApprovalDecider,
+    options?: EmailApprovalRetryOptions,
+  ) => Promise<EmailSendLogEntry>
 }
 
 /**
@@ -128,7 +168,7 @@ export function createEmailService(options: EmailServiceOptions): EmailService {
   function unwrap(id: string, result: EmailApprovalResult): EmailSendLogEntry {
     if (result.ok) return result.entry
     if (result.code === 'not_found') throw new EmailSendLogNotFoundError(id)
-    throw new EmailApprovalError(result.code, result.message, result.entry)
+    throw new EmailApprovalError(result.code, result.message, result.entry, result.violations)
   }
 
   return {
@@ -192,16 +232,50 @@ export function createEmailService(options: EmailServiceOptions): EmailService {
       return entry
     },
 
-    async approveSendLogEntry(id, decider) {
-      return unwrap(id, await approval.approve(id, decider))
+    getSendLogEdits(id) {
+      if (!getEmailSendLogEntry(db, id)) throw new EmailSendLogNotFoundError(id)
+      return listEmailSendLogEdits(db, id)
+    },
+
+    /**
+     * Only the frozen copies recorded on this entry are reachable: the index
+     * selects from the entry's own list, the stored reference is validated
+     * against the attachment dir, and the bytes must still match their hash.
+     */
+    async getSendLogAttachment(id, index) {
+      const entry = getEmailSendLogEntry(db, id)
+      if (!entry) throw new EmailSendLogNotFoundError(id)
+      const attachment = Number.isInteger(index) && index >= 0 ? entry.attachments[index] : undefined
+      if (!attachment) throw new EmailAttachmentUnavailableError('Attachment not found', false)
+      // Hashed and then streamed through one descriptor: the preview never
+      // holds the whole file in memory and cannot serve bytes it did not check.
+      const opened = await openVerifiedFrozenEmailAttachment(attachment)
+      if (!opened.ok) {
+        throw new EmailAttachmentUnavailableError(opened.error, /mismatch/i.test(opened.error))
+      }
+      return {
+        filename: attachment.filename,
+        contentType: attachment.contentType,
+        sha256: attachment.sha256!,
+        size: opened.size,
+        stream: opened.stream,
+      }
+    },
+
+    async editSendLogEntry(id, changes, editor, expectedRevision) {
+      return unwrap(id, await approval.edit(id, changes, editor, expectedRevision))
+    },
+
+    async approveSendLogEntry(id, decider, options) {
+      return unwrap(id, await approval.approve(id, decider, options))
     },
 
     async rejectSendLogEntry(id, decider) {
       return unwrap(id, await approval.reject(id, decider))
     },
 
-    async retrySendLogEntry(id, decider) {
-      return unwrap(id, await approval.retry(id, decider))
+    async retrySendLogEntry(id, decider, options) {
+      return unwrap(id, await approval.retry(id, decider, options))
     },
   }
 }

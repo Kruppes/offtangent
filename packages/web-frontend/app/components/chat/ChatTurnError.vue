@@ -2,7 +2,7 @@
   <div class="w-full overflow-hidden rounded-lg border border-destructive/40 bg-destructive/5">
     <div class="flex items-center gap-2 border-b border-destructive/20 px-3 py-2 text-xs">
       <AppIcon name="warning" class="h-3 w-3 shrink-0 text-destructive" />
-      <span class="font-medium text-destructive">{{ $t('chat.turnError') }}</span>
+      <span class="font-medium text-destructive">{{ msg.errorInfo!.cause === 'refusal' ? $t('chat.turnErrorRefusal') : $t('chat.turnError') }}</span>
       <span v-if="msg.errorInfo!.attempts > 0" class="ml-auto shrink-0 text-2xs text-muted-foreground">
         {{ $t('chat.turnErrorRetried', { count: msg.errorInfo!.attempts }) }}
       </span>
@@ -10,8 +10,8 @@
     <div class="whitespace-pre-wrap break-words px-3 py-2 text-xs text-foreground">{{ msg.content }}</div>
     <!-- Manual retry. Answered by the backend against the persisted
          error row, so it survives a reload and disables itself once
-         the conversation moved on. -->
-    <template v-if="msg.chatAction">
+         the conversation moved on. Never for a safety refusal. -->
+    <template v-if="msg.chatAction && msg.errorInfo!.cause !== 'refusal'">
       <div
         v-if="msg.chatAction.resolution"
         class="border-t border-destructive/20 px-3 py-2 text-xs text-muted-foreground"

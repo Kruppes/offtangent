@@ -500,3 +500,18 @@ describe('review 1, finding 6: stale rule 1 at the persist point of a user messa
     expect(getInteraction(db, card)!.status).toBe('open')
   })
 })
+
+it('review3: q and attention/unread retain the correct intersection before pagination', async () => {
+  const awaiting = sessionManager.createThread('1','main','Needle awaiting unread')
+  const awaitingRead = sessionManager.createThread('1','main','Needle awaiting read')
+  const unread = sessionManager.createThread('1','main','Needle unread')
+  const quiet = sessionManager.createThread('1','main','Needle quiet')
+  const nonmatch = sessionManager.createThread('1','main','Different title')
+  insertBlockMessage(awaiting.id); insertBlockMessage(awaitingRead.id); insertBlockMessage(nonmatch.id)
+  db.prepare("INSERT INTO chat_messages(session_id,user_id,role,content,agent_id,timestamp) VALUES(?,1,'assistant','hello','main',?)").run(unread.id,minutesAgo(60))
+  db.prepare("INSERT INTO chat_messages(session_id,user_id,role,content,agent_id,timestamp) VALUES(?,1,'user','hello','main',?)").run(quiet.id,minutesAgo(60))
+  expect((await api('POST',`/api/strands/${awaitingRead.id}/read`)).status).toBe(204)
+  expect((await listStrands('?q=needle&attention=1')).map(s=>s.id).sort()).toEqual([awaiting.id,awaitingRead.id].sort())
+  expect((await listStrands('?q=needle&unread=1')).map(s=>s.id).sort()).toEqual([awaiting.id,unread.id].sort())
+  expect((await listStrands('?q=needle&attention=1&unread=1&limit=1')).map(s=>s.id)).toEqual([awaiting.id])
+})

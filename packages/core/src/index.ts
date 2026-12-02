@@ -5,6 +5,9 @@ export type { AgentHeartbeatSettings, AgentHeartbeatNightMode, AgentHeartbeatSer
 export { initDatabase, getDatabase, isValidUsername, validateUsername } from './database.js'
 export { getOAuthAuth, oauthLogin } from './pi-oauth.js'
 export type { Database } from './database.js'
+export { attachReadPool, detachReadPool, readDbFor, ReadQueryTimeoutError } from './db-read-pool.js'
+export type { ReadDb, ReadQueryOptions } from './db-read-pool.js'
+export { startToolCallsFtsBackfill, toolCallsFtsBackfillCursor } from './tool-calls-fts.js'
 export {
   getDataDir,
   getUploadsDir,
@@ -186,18 +189,19 @@ export {
   resolvePromptProfileOptions,
 } from './provider-config.js'
 export type { StreamCacheOptions } from './provider-config.js'
-// Live model discovery (Kimi Code plan `/coding/v1/models`).
+// Live model discovery (adapter registry: Kimi Code, Anthropic, Codex, OpenAI).
 export {
   createLiveModelRefresher,
+  getLiveModelStatus,
   hasLiveModels,
   listCatalogWithLiveModels,
   LIVE_MODEL_REFRESH_INTERVAL_MS,
   refreshProviderLiveModels,
   scheduleLiveModelRefreshForProvider,
 } from './live-model-refresh.js'
-export type { LiveModelRefresher, LiveModelRefreshResult } from './live-model-refresh.js'
+export type { LiveModelRefresher, LiveModelRefreshResult, LiveModelStatus } from './live-model-refresh.js'
 export { deleteLiveModels, getLiveModelEntry, parseKimiModelsResponse } from './kimi-live-models.js'
-export type { LiveModelInfo } from './kimi-live-models.js'
+export type { LiveModelInfo, LiveModelRejection } from './kimi-live-models.js'
 export type { ProviderConfig, MaskedProviderConfig, MaskedProvidersFile, ProviderModelConfig, ProvidersFile, ProviderType, ProviderTypePreset, ProviderExtraFieldDef, AuthMethod, TextVerbosity, ProviderTransport, PromptProfile, PromptProfileOptions, AvailableModel, OAuthCredentialsStored, TokenPriceTable } from './provider-config.js'
 // Replacements for the deprecated @earendil-works/pi-ai/compat free functions.
 // Re-exported so packages outside core (web-backend) can reach them, since
@@ -717,7 +721,112 @@ export type {
   TaskFilterClause,
   TaskFilterClauseOptions,
 } from './task-store.js'
-export { TaskRunner, formatTaskInjection, TaskExecutionRefusedError, TASK_EXECUTION_REFUSED_PREFIX } from './task-runner.js'
+export {
+  GOAL_STATES,
+  GOAL_TERMINAL_STATES,
+  isGoalTerminal,
+  ensureGoalSchema,
+  getGoal,
+  getGoalRound,
+  listGoalRounds,
+  lineageRoundCostUsd,
+  initGoal,
+  planGoalTransition,
+  advanceGoal,
+  recordGoalUsage,
+  listPendingGoalOutbox,
+  listGoalOutbox,
+  claimGoalOutbox,
+  releaseGoalOutbox,
+  renewGoalOutboxClaim,
+  markGoalOutboxDelivered,
+  GOAL_OUTBOX_CLAIM_TTL_MS,
+  drainGoalOutbox,
+  goalLeaseOwnerId,
+  acquireGoalLease,
+  renewGoalLease,
+  releaseGoalLease,
+  listRecoverableGoals,
+  shiftGoalDeadline,
+  markGoalPaused,
+} from './goal-store.js'
+export type {
+  GoalState,
+  GoalAbortState,
+  GoalCheckClass,
+  GoalVerdict,
+  GoalDataClass,
+  GoalUsage,
+  GoalEvent,
+  GoalOutboxPayload,
+  GoalOutboxKind,
+  GoalOutboxEntry,
+  GoalSnapshot,
+  GoalRound,
+  GoalInitInput,
+  AdvanceResult,
+  AdvanceOptions,
+} from './goal-store.js'
+export {
+  GOAL_SETTING_DEFAULT_BUDGET_USD,
+  GOAL_SETTING_DEFAULT_BUDGET_USD_CRON,
+  GOAL_SETTING_DEFAULT_MAX_ROUNDS,
+  GOAL_MAX_ROUNDS_MIN,
+  GOAL_MAX_ROUNDS_MAX,
+  GOAL_DEFAULT_MAX_ROUNDS,
+  GOAL_DEFAULT_BUDGET_USD_INTERACTIVE,
+  GOAL_DEFAULT_BUDGET_USD_CRON,
+  normalizeGoalDefaultsSettings,
+  validateGoalDefaultsSettings,
+  normalizeMaxConcurrentChecks,
+  GOAL_MAX_CONCURRENT_CHECKS_DEFAULT,
+  GOAL_MAX_CONCURRENT_CHECKS_MAX,
+} from './goal-params.js'
+export type { GoalDefaultsSettings } from './goal-params.js'
+export { readGoalDefaultsFromConfig } from './goal-create.js'
+export {
+  GOAL_SETTING_PRIVATE_EVALUATION,
+  GOAL_SETTING_EVALUATOR_PROVIDER,
+  GOAL_PRIVATE_EVALUATION_MODES,
+  GOAL_DEFAULT_PRIVATE_EVALUATION,
+  GOAL_EVIDENCE_FIELDS,
+  GOAL_FULL_FIELDS,
+  GOAL_PRIVATE_CLOUD_FIELDS,
+  GOAL_EVIDENCE_LIMITS,
+  GOAL_EVALUATOR_SYSTEM_PROMPT,
+  normalizeGoalPrivateEvaluation,
+  validateGoalEvaluatorSettings,
+  isGoalPrivateTool,
+  classifyGoalDataClass,
+  listGoalToolNames,
+  resolveGoalEvaluatorRoute,
+  buildGoalEvaluatorPayload,
+  buildGoalEvaluatorPrompt,
+  parseGoalVerdict,
+  enforceGoalRunnerRules,
+  runGoalEvaluator,
+  goalVerdictEvent,
+  createPiGoalEvaluatorCall,
+  GoalEvaluatorRefusedError,
+} from './goal-evaluator.js'
+export type {
+  GoalPrivateEvaluation,
+  GoalDataClassInput,
+  GoalDataClassResult,
+  GoalEvidenceField,
+  GoalEvaluatorRouteInput,
+  GoalEvaluatorRoute,
+  GoalEvaluatorEvidence,
+  GoalEvaluatorPayload,
+  ParsedGoalVerdict,
+  GoalEvaluatorCallRequest,
+  GoalEvaluatorCall,
+  RunGoalEvaluatorInput,
+  GoalEvaluatorOutcome,
+  PiGoalEvaluatorDeps,
+} from './goal-evaluator.js'
+export { redactGoalText, capGoalText, GOAL_PERSIST_LIMITS } from './goal-redact.js'
+export { TaskRunner, formatTaskInjection, TaskExecutionRefusedError, GoalLeaseHeldError, GOAL_LEASE_TTL_MS, TASK_EXECUTION_REFUSED_PREFIX } from './task-runner.js'
 export type { TaskRunnerOptions, TaskOverrides, TaskQueueInfo, TaskSteerResult } from './task-runner.js'
 export {
   DEFAULT_MAX_CONCURRENT_TASKS,
@@ -1048,6 +1157,24 @@ export {
 } from './cron-parser.js'
 export type { CronFields } from './cron-parser.js'
 export {
+  DEFAULT_CATCHUP_WINDOW_MINUTES,
+  MAX_CATCHUP_WINDOW_MINUTES,
+  SUPERSEDE_MS as CATCHUP_SUPERSEDE_MS,
+  effectiveCatchupWindowMinutes,
+  validateCatchupWindowMinutes,
+  evaluateMissedSlot,
+  findMissedSlots,
+  buildCatchupMarker,
+  formatCatchupReport,
+} from './cron-catchup.js'
+export type {
+  CatchupReport,
+  CatchupReportRun,
+  CatchupReportMissed,
+  CatchupTrigger,
+  MissedSlotDecision,
+} from './cron-catchup.js'
+export {
   loadEmailAccounts,
   saveEmailAccounts,
   listEmailAccounts,
@@ -1080,6 +1207,8 @@ export {
   decodeHtmlEntities,
   describeConnectionError,
   isUnknownSendOutcome,
+  createOutgoingMessageId,
+  sentFolderCandidates,
   EmailSendUnknownOutcomeError,
 } from './email-client.js'
 export type {
@@ -1095,6 +1224,7 @@ export type {
   EmailOutgoingAttachment,
   EmailSendInput,
   EmailSendResult,
+  EmailSentLookupResult,
   EmailConnectionCheck,
   EmailConnectionTestResult,
   EmailSecurity,
@@ -1124,13 +1254,18 @@ export {
   EMAIL_SENDING_UNKNOWN_REASON,
   EMAIL_SEND_UNKNOWN_OUTCOME_MESSAGE,
   failStaleSendingEntries,
+  listEmailSendLogEdits,
 } from './email-send-log.js'
 export type {
+  EmailSendLogEdit,
+  EmailSendLogContent,
   EmailSendLogEntry,
   EmailSendLogStatus,
+  EmailSendOutcome,
   EmailSendLogAttachment,
   CreateEmailSendLogInput,
   UpdateEmailSendLogInput,
+  UpdateEmailSendLogConditions,
   ListEmailSendLogOptions,
 } from './email-send-log.js'
 export {
@@ -1159,6 +1294,22 @@ export {
 export type { EmailToolsDeps } from './email-tools.js'
 export { createEmailApprovalService, recoverStuckApprovedEmails } from './email-approval.js'
 export {
+  freezeEmailAttachments,
+  readEmailWorkspaceAttachments,
+  readFrozenEmailAttachment,
+  openVerifiedFrozenEmailAttachment,
+  getEmailApprovalAttachmentLimits,
+  getEmailAttachmentExtraRoots,
+  getEmailApprovalAttachmentDir,
+  emailApprovalWebUrl,
+  formatEmailApprovalAttachmentLine,
+} from './email-approval-attachments.js'
+export type {
+  EmailApprovalAttachmentLimits,
+  FreezeEmailAttachmentsOptions,
+  FrozenAttachmentStream,
+} from './email-approval-attachments.js'
+export {
   registerEmailApprovalNotifier,
   clearEmailApprovalNotifiers,
   notifyEmailApprovalRequested,
@@ -1170,6 +1321,9 @@ export type {
   EmailApprovalDecider,
   EmailApprovalResult,
   EmailApprovalErrorCode,
+  EmailApprovalEditInput,
+  EmailApprovalDecisionOptions,
+  EmailApprovalRetryOptions,
 } from './email-approval.js'
 export type { EmailApprovalNotifier } from './email-approval-notifier.js'
 export { ScheduledTaskStore, initScheduledTasksTable } from './scheduled-task-store.js'
@@ -1562,7 +1716,7 @@ export type {
   Stage1Outcome,
   ParseStage1Result,
 } from './capture-split.js'
-export { errorClass, errorTextClass, publicProviderError, withRawError } from './log-safe-error.js'
+export { errorClass, errorTextClass, isSafetyRefusal, isSafetyRefusalError, publicProviderError, SAFETY_REFUSAL_NOTICE, withRawError } from './log-safe-error.js'
 export type { LogSafeErrorClass } from './log-safe-error.js'
 export { shortenForVoice, VOICE_SHORTEN_SYSTEM_PROMPT } from './voice-shorten.js'
 export type { VoiceShortenOptions, VoiceShortenCompletion } from './voice-shorten.js'
@@ -1747,6 +1901,7 @@ export type { TaskOwnership, TaskOwnershipLineage, TaskSessionLineage } from './
 export {
   buildStrandTaskTree,
   buildTaskActivityFrame,
+  findStrandTasks,
   resolveTaskStrandId,
   MAX_TASK_TREE_DEPTH,
   MAX_TASK_TREE_NODES,
@@ -1927,7 +2082,7 @@ export type {
 } from './interaction-answer-port.js'
 // S1-D: user interjection (steer) into a running turn.
 export { formatSteerBlock, markUserMessageSteerState, SteerSlot, STEER_DATA_HEADER } from './steer.js'
-export type { SteerOffer, SteerOfferOptions, SteerRejectReason } from './steer.js'
+export type { SteerOffer, SteerOfferOptions, SteerRejectReason, SteerSettlement } from './steer.js'
 
 export { createConsolidationBackup, consolidationBackupScopeId, ConsolidationBackupError } from "./memory-consolidation-backup.js"
 export type { ConsolidationBackupResult, ConsolidationBackupErrorCode } from "./memory-consolidation-backup.js"

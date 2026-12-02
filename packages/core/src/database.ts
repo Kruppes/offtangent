@@ -18,6 +18,9 @@ import { ensurePersonaTable } from './persona-store.js'
 import { ensurePersonaDelegationTable } from './persona-delegation-log.js'
 import { closeOrphanedStrandTurns, ensureStrandStatsSchema } from './strand-turns.js'
 import { NON_WORK_TOOL_NAMES } from './tool-names.js'
+import { ensureGoalSchema } from './goal-store.js'
+import { ensureCatchupOutboxTable } from './scheduled-task-store.js'
+import { ensureToolCallsFts } from './tool-calls-fts.js'
 
 export type Database = BetterSqlite3.Database
 
@@ -209,6 +212,11 @@ export function initDatabase(dbPath?: string): Database {
 
   db = new BetterSqlite3(resolvedPath)
   db.pragma('journal_mode = WAL')
+  // WAL stays consistent with NORMAL; a power loss can drop the last commits
+  // but each write no longer waits for an fsync on the event loop.
+  db.pragma('synchronous = NORMAL')
+  db.pragma('cache_size = -65536')
+  db.pragma('temp_store = MEMORY')
   db.pragma('foreign_keys = ON')
   db.exec(SCHEMA)
 
@@ -331,6 +339,7 @@ export function initDatabase(dbPath?: string): Database {
   if (!chatMessagesFtsExists) {
     db.exec("INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild')")
   }
+  ensureToolCallsFts(db)
 
   // Create tasks table
   db.exec(`
@@ -416,6 +425,19 @@ export function initDatabase(dbPath?: string): Database {
   if (!scheduledCols.find(c => c.name === 'output_schema')) {
     db.exec("ALTER TABLE scheduled_tasks ADD COLUMN output_schema TEXT DEFAULT NULL")
   }
+  // Goal mode for cronjobs (Spec v2 §2.2): goal parameters as JSON, opt-in per cronjob.
+  if (!scheduledCols.find(c => c.name === 'goal_json')) {
+    db.exec("ALTER TABLE scheduled_tasks ADD COLUMN goal_json TEXT DEFAULT NULL")
+  }
+  // Catch-up of missed slots (plan scheduler-catchup): window per cronjob + accounted-for slot.
+  if (!scheduledCols.find(c => c.name === 'catchup_window_minutes')) {
+    db.exec("ALTER TABLE scheduled_tasks ADD COLUMN catchup_window_minutes INTEGER DEFAULT NULL")
+  }
+  if (!scheduledCols.find(c => c.name === 'last_slot_at')) {
+    db.exec("ALTER TABLE scheduled_tasks ADD COLUMN last_slot_at TEXT DEFAULT NULL")
+  }
+  // Durable outbox of catch-up report entries (review 2, N1): own table, additive.
+  ensureCatchupOutboxTable(db)
 
   // Fork: add agent_id column to tasks for multi-persona task routing.
   // (Also done in initTasksTable for store-level callers — this covers the
@@ -1072,6 +1094,10 @@ export function initDatabase(dbPath?: string): Database {
   // Persona delegation protocol (plan persona-architektur 1c): one row per
   // ask_agent call / foreign-persona task. Additive, no backfill.
   ensurePersonaDelegationTable(db)
+
+  // Goal mode for create_task (Spec v2 S1): goal_* columns on tasks plus the
+  // goal_rounds audit and goal_outbox delivery tables. Additive, idempotent.
+  ensureGoalSchema(db)
 
   // Strand statistics (context panel, phase B): `strand_turns` plus nullable
   // turn/billing/persona columns on token_usage, tool_calls and

@@ -1,5 +1,5 @@
-import { extractUploadsFromToolResult, recordMessageArtifacts, serializeUploadsMetadata } from '@axiom/core'
-import type { Database, UploadDescriptor } from '@axiom/core'
+import { buildTurnErrorMetadata, errorTextClass, extractUploadsFromToolResult, formatTurnErrorContent, recordMessageArtifacts, SAFETY_REFUSAL_NOTICE, serializeUploadsMetadata } from '@axiom/core'
+import type { Database, LogSafeErrorClass, UploadDescriptor } from '@axiom/core'
 
 /**
  * The transcript of one task-injection turn.
@@ -32,13 +32,22 @@ export class TaskInjectionTranscript {
   failed = false
 
   /**
+   * True when the error was a provider safety refusal. Such a turn is final:
+   * re-delivering it would send the same history again and produce another
+   * flagged request (review 2026-11-22, blocker 3). The composition abandons
+   * the injection instead of leaving it pending.
+   */
+  refused = false
+
+  /**
    * Consume one chunk. Returns the uploads this chunk added, so the caller can
    * put an `attachment` frame on the bus for each of them — without that frame
    * a live client shows the answer but not the file it talks about.
    */
-  record(chunk: { type: string; text?: string; toolResult?: unknown }): UploadDescriptor[] {
+  record(chunk: { type: string; text?: string; toolResult?: unknown; error?: string; rawError?: string; safetyRefusal?: boolean; errorClass?: LogSafeErrorClass }): UploadDescriptor[] {
     if (chunk.type === 'error') {
       this.failed = true
+      if (isTaskInjectionRefusal(chunk)) this.refused = true
       return []
     }
     if (chunk.type === 'text' && chunk.text) {
@@ -58,6 +67,17 @@ export class TaskInjectionTranscript {
     return this.text
   }
 
+  /**
+   * The content the history row gets. A refused injection keeps what the
+   * provider produced before the refusal (like an interactive turn's terminal
+   * failure), but visibly marked as incomplete (review R3, should 1), so
+   * neither the reader nor a later request mistakes it for a finished answer.
+   */
+  get persistedText(): string {
+    if (!this.refused) return this.text
+    return this.text ? `${this.text}\n\n${INCOMPLETE_REFUSAL_MARKER}` : INCOMPLETE_REFUSAL_MARKER
+  }
+
   get uploads(): readonly UploadDescriptor[] {
     return this.collected
   }
@@ -73,7 +93,11 @@ export class TaskInjectionTranscript {
    * (and every other outgoing one) uses, so no client needs a second parser.
    */
   buildMetadata(): string {
-    const base = { type: 'task_injection_response', telegramDelivered: this.telegramDelivered }
+    const base = {
+      type: 'task_injection_response',
+      telegramDelivered: this.telegramDelivered,
+      ...(this.refused ? { incomplete: 'safety_refusal' as const } : {}),
+    }
     if (this.collected.length === 0) return JSON.stringify(base)
     const files = JSON.parse(serializeUploadsMetadata([...this.collected])) as { files: UploadDescriptor[] }
     return JSON.stringify({ ...base, ...files })
@@ -94,10 +118,36 @@ export class TaskInjectionTranscript {
     if (this.isEmpty) return null
     const result = db.prepare(
       'INSERT INTO chat_messages (session_id, user_id, role, content, metadata, agent_id) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(target.sessionId, target.userId, 'assistant', this.text, this.buildMetadata(), target.agentId)
+    ).run(target.sessionId, target.userId, 'assistant', this.persistedText, this.buildMetadata(), target.agentId)
     const messageId = Number(result.lastInsertRowid)
     this.recordArtifacts(db, messageId, target)
     return messageId
+  }
+
+  /**
+   * Persist the fixed refusal notice as a typed `turn_error` row (cause
+   * `refusal`, no `retryActionId`), exactly like the TurnRunner does for an
+   * interactive turn (review R2, should 1). Written once, at the refusal's
+   * error frame; the caller guards the transition. Returns the row id and the
+   * row's text, which is what a channel without structured rendering
+   * (Telegram) shows. Never carries provider text.
+   */
+  persistRefusalNotice(
+    db: Database,
+    target: { sessionId: string; userId: number; agentId: string },
+  ): { messageId: number; content: string } {
+    const info = {
+      cause: 'refusal' as const,
+      error: SAFETY_REFUSAL_NOTICE,
+      attempts: 0,
+      retryable: false,
+      occurredAt: new Date().toISOString(),
+    }
+    const content = formatTurnErrorContent(info)
+    const result = db.prepare(
+      'INSERT INTO chat_messages (session_id, user_id, role, content, metadata, agent_id) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(target.sessionId, target.userId, 'system', content, JSON.stringify(buildTurnErrorMetadata(info)), target.agentId)
+    return { messageId: Number(result.lastInsertRowid), content }
   }
 
   /** Never throws: a canvas that cannot be stored must not lose the answer. */
@@ -113,7 +163,7 @@ export class TaskInjectionTranscript {
         strandId: target.sessionId,
         userId: target.userId,
         agentId: target.agentId,
-        content: this.text,
+        content: this.persistedText,
         uploads: [...this.collected],
       })
       for (const skip of recorded.skipped) {
@@ -124,4 +174,31 @@ export class TaskInjectionTranscript {
       console.error('[task-injection] Failed to record artifacts:', err)
     }
   }
+}
+
+/**
+ * Visible marker on the history row of a refused injection that had already
+ * produced text or files: the answer was stopped, not finished. Fixed text,
+ * never provider text.
+ */
+export const INCOMPLETE_REFUSAL_MARKER = '_[Incomplete: the provider\'s safety filter stopped this answer here.]_'
+
+/**
+ * Whether an injection error chunk is a provider safety refusal, decided in
+ * the same order as the TurnRunner (review R3, blocker 3):
+ * 1. the runtime flag `safetyRefusal`;
+ * 2. the structured `errorClass` the runtime decided once from the error
+ *    (status, name/code, pi-ai stop reason). When it is present it is final:
+ *    a structured `auth` error whose text quotes a refusal phrase stays `auth`
+ *    and the injection stays `pending` for the sweeper;
+ * 3. only a legacy chunk without a class is classified from its text: the raw
+ *    provider text first, then the public text (the fixed notice for a
+ *    refusal, matched by exact equality).
+ */
+export function isTaskInjectionRefusal(chunk: { type: string; error?: string; rawError?: string; safetyRefusal?: boolean; errorClass?: LogSafeErrorClass }): boolean {
+  if (chunk.type !== 'error') return false
+  if (chunk.safetyRefusal === true) return true
+  if (chunk.errorClass !== undefined) return chunk.errorClass === 'safety_refusal'
+  if (chunk.rawError !== undefined && errorTextClass(chunk.rawError) === 'safety_refusal') return true
+  return errorTextClass(chunk.error) === 'safety_refusal'
 }

@@ -48,8 +48,28 @@ export type SteerRejectReason =
   /** The agent does not support steering. */
   | 'unsupported'
 
+/**
+ * How an accepted steer ended (review R2, blocker 1):
+ * - `delivered`: a model request carrying it started streaming;
+ * - `refused`: it was part of an assembled request that the provider's safety
+ *   filter declined terminally. It reached the provider, so it is never sent
+ *   again automatically (no gate fallback, no placeholder, no boot recovery);
+ * - `not_sent`: the run ended without a request carrying it; the caller runs
+ *   it as a turn of its own.
+ */
+export type SteerSettlement = 'delivered' | 'refused' | 'not_sent'
+
 export type SteerOffer =
-  | { accepted: true; /** `true` once handed to the loop, `false` when the run ended without it. */ settled: Promise<boolean> }
+  | {
+    accepted: true
+    /**
+     * `true` once the steer is consumed and must NOT run again (`delivered`
+     * or `refused`), `false` when the run ended without sending it.
+     */
+    settled: Promise<boolean>
+    /** The distinct outcome behind `settled`; optional for agents that predate it. */
+    outcome?: Promise<SteerSettlement>
+  }
   | { accepted: false; reason: SteerRejectReason }
 
 /** `preformatted`: `text` is already a sealed, escaped data block (an ask_user answer block) and is delivered as is. */
@@ -61,7 +81,7 @@ interface PendingSteer {
   text: string
   messageId: number | null
   preformatted: boolean
-  resolve: (delivered: boolean) => void
+  resolve: (outcome: SteerSettlement) => void
 }
 
 /**
@@ -76,7 +96,10 @@ interface PendingSteer {
  * ends. Between batch end and that confirmation the steer is "in flight"; a
  * run that ends (error, guard refusal, abort, turn end) meanwhile settles
  * `false`, and the caller turns the message into
- * a queued turn of its own.
+ * a queued turn of its own. Exception (review R2, blocker 1): an ARMED steer
+ * of a run that ended in a provider safety refusal was part of the refused
+ * request; it settles `refused` (= consumed, `settled` true) and never runs
+ * again.
  */
 export class SteerSlot {
   private toolPhase = false
@@ -96,10 +119,10 @@ export class SteerSlot {
   offer(text: string, messageId: number | null = null, opts: SteerOfferOptions = {}): SteerOffer {
     if (!this.toolPhase) return { accepted: false, reason: 'not_in_tool_phase' }
     if (this.pending) return { accepted: false, reason: 'slot_taken' }
-    let resolve!: (delivered: boolean) => void
-    const settled = new Promise<boolean>((r) => { resolve = r })
+    let resolve!: (outcome: SteerSettlement) => void
+    const outcome = new Promise<SteerSettlement>((r) => { resolve = r })
     this.pending = { text, messageId, preformatted: opts.preformatted === true, resolve }
-    return { accepted: true, settled }
+    return { accepted: true, settled: outcome.then(o => o !== 'not_sent'), outcome }
   }
 
   /**
@@ -114,7 +137,7 @@ export class SteerSlot {
     this.pending = null
     if (!pending) return null
     if (endsRun) {
-      pending.resolve(false)
+      pending.resolve('not_sent')
       return null
     }
     const block = pending.preformatted ? pending.text : formatSteerBlock(pending.text, { messageId: pending.messageId })
@@ -159,19 +182,26 @@ export class SteerSlot {
     const flight = this.inFlight
     if (!flight || !flight.armed) return null
     this.inFlight = null
-    flight.steer.resolve(true)
+    flight.steer.resolve('delivered')
     return { messageId: flight.steer.messageId }
   }
 
-  /** The run ended (normally, aborted or failed): a pending or in-flight steer was not delivered. */
-  runEnded(): void {
+  /**
+   * The run ended (normally, aborted or failed): a pending or in-flight steer
+   * was not delivered. `refused`: the run ended in a terminal safety refusal;
+   * an in-flight steer that was ARMED (part of an assembled request, which is
+   * the refused one: the run makes no request after it) settles `refused` and
+   * is never sent again (review R2, blocker 1). A pending or unarmed steer
+   * never reached the provider and stays `not_sent`.
+   */
+  runEnded(opts: { refused?: boolean } = {}): void {
     this.toolPhase = false
     const pending = this.pending
     const flight = this.inFlight
     this.pending = null
     this.inFlight = null
-    pending?.resolve(false)
-    flight?.steer.resolve(false)
+    pending?.resolve('not_sent')
+    flight?.steer.resolve(opts.refused === true && flight.armed ? 'refused' : 'not_sent')
   }
 }
 
@@ -195,7 +225,7 @@ function messageText(message: unknown): string | null {
 export function markUserMessageSteerState(
   db: { prepare(sql: string): { get(...args: unknown[]): unknown; run(...args: unknown[]): unknown } } | null | undefined,
   messageId: number | null | undefined,
-  state: { steer: true; turnId: string } | { steerDelivered: true } | { queued: true; waitingForTurnId?: string | null; steerRecovered?: boolean },
+  state: { steer: true; turnId: string } | { steerDelivered: true } | { steerRefused: true } | { queued: true; waitingForTurnId?: string | null; steerRecovered?: boolean },
 ): boolean {
   if (!db || messageId === null || messageId === undefined) return true
   try {
@@ -212,10 +242,17 @@ export function markUserMessageSteerState(
       meta = { ...meta, steer: true, turnId: state.turnId }
       delete meta.queued
       delete meta.steerDelivered
+      delete meta.steerRefused
     } else if ('steerDelivered' in state) {
       // Only a row that is still a steer can be delivered (a fallback may have requeued it).
       if (meta.steer !== true) return true
       meta = { ...meta, steerDelivered: true }
+    } else if ('steerRefused' in state) {
+      // Part of a request the provider's safety filter declined: never sent
+      // again (review R2, blocker 1). Distinct from `steerDelivered` (it got
+      // no answer) and from a not-sent steer (restart recovery skips it).
+      if (meta.steer !== true) return true
+      meta = { ...meta, steerRefused: true }
     } else {
       meta = {
         ...meta,
@@ -226,6 +263,7 @@ export function markUserMessageSteerState(
       delete meta.steer
       delete meta.turnId
       delete meta.steerDelivered
+      delete meta.steerRefused
     }
     db.prepare('UPDATE chat_messages SET metadata = ? WHERE id = ?').run(JSON.stringify(meta), messageId)
     return true

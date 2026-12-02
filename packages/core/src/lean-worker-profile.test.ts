@@ -307,11 +307,25 @@ describe('lean-worker-profile (runner + create_task)', () => {
       // No raw tool output in the stored resume prompt (tool names only).
       expect(resumed.prompt).not.toContain('PRIVATE-RAW-KONTO')
       expect(resumed.prompt).toContain('read_file')
+      expect(resumed.prompt).toContain('may have executed without being recorded')
+      expect(resumed.prompt).not.toContain('Recent recorded external actions')
       // It ran in the lean envelope.
       expect(captures).toHaveLength(1)
       expect(captures[0].systemPrompt).toBe(LEAN_SYSTEM_PROMPT)
       expect(captures[0].tools.map(t => t.name)).toEqual([...LEAN_TOOL_WHITELIST])
       expect(runner.getStore().getById(task.id)!.status).toBe('failed')
+    })
+
+    it('includes the target of a recorded external action in the lean recovery warning', async () => {
+      orphanLeanTask()
+      db.prepare("INSERT INTO tool_calls (session_id, tool_name, input, output, duration_ms, status) VALUES (?, 'email_send', ?, ?, 1, 'success')")
+        .run('lean-recover-session', '{"to":["reader@example.com"]}', JSON.stringify({
+          content: [{ type: 'text', text: 'Email sent' }], details: { logId: 1, status: 'sent' },
+        }))
+      await runner.recoverTasks(name => name === 'Ollama' ? localOllama : null, cloud)
+      const prompt = runner.getStore().list().find(t => t.name === 'Lean R (resumed)')!.prompt
+      expect(prompt).toContain('email_send to="reader@example.com": completed')
+      expect(prompt).not.toContain('PRIVATE-RAW-ACCOUNT')
     })
 
     it('fails instead of falling back to the default (cloud) provider when the local provider is gone', async () => {

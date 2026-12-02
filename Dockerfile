@@ -6,6 +6,9 @@ ENV NODE_VERSION=22
 # Install system packages
 # poppler-utils: pdftotext/pdfinfo for the local text extraction of mail
 # attachments (connectors/attachment-text.ts)
+# Goal-mode checks do NOT run in this container (no bubblewrap here, no extra
+# security_opt): they run in the separate check sidecar, see
+# sidecar/goal-check/Dockerfile and docs/goal-mode-sandbox.md.
 RUN apt-get update && apt-get install -y \
     git \
     python3 \
@@ -35,6 +38,38 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
+
+# apt network robustness, used by image builds, the boot-time package restore
+# and runtime installs alike: retry transient mirror errors, do not hang on a
+# stalled connection, skip IPv6 (the default Docker bridge has no IPv6 route;
+# on 2026-11-19 every IPv6 attempt failed before falling back to IPv4), and
+# do not fetch Translation-* indexes (only package descriptions, smaller
+# `apt-get update`).
+RUN printf '%s\n' \
+      'Acquire::Retries "5";' \
+      'Acquire::http::Timeout "30";' \
+      'Acquire::https::Timeout "30";' \
+      'Acquire::ForceIPv4 "true";' \
+      'Acquire::Languages "none";' \
+      > /etc/apt/apt.conf.d/80offtangent-net
+
+# Frequently used agent packages, baked in so the boot-time restore from
+# /data/agent-packages.txt skips them (see entrypoint.sh). Selection and
+# reasoning: FOLLOWUPS.md "Boot speed". Without Recommends, like the restore.
+# Large or rarely used packages (clang, kicad, prusa-slicer, openjdk, binwalk,
+# ARM cross toolchains, ...) deliberately stay in the restore list.
+# python3-yaml/python3-numpy used to arrive only as Recommends of binwalk
+# (python3-pyqtgraph); skills import them (generieren, wheel-build-advisor).
+# python3-pil: read_file downscales images > 1600 px / 3.5 MB for the model.
+ARG BAKED_PACKAGES="autoconf automake bison bc cmake cpio rsync sqlite3 busybox \
+      python3.12-venv python3-cairo gir1.2-rsvg-2.0 \
+      xvfb libgl1 libegl1 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 \
+      libxkbcommon0 libsm6 libxi6 libxfixes3 libxxf86vm1 \
+      openscad openscad-mcad tesseract-ocr espeak-ng file \
+      python3-yaml python3-numpy python3-pil"
+RUN apt-get update && apt-get install -y --no-install-recommends $BAKED_PACKAGES \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '%s\n' $BAKED_PACKAGES | sort -u > /etc/offtangent-baked-packages.txt
 
 # Verify installations
 RUN node --version && npm --version && git --version && python3 --version && jq --version
@@ -86,13 +121,25 @@ COPY data/skills_agent /app/skills_agent_defaults
 # Save baseline package snapshot for auto-tracking agent-installed packages
 # Uses apt-mark showmanual to only capture explicitly installed packages,
 # matching the tracking logic in track-packages.sh
-RUN apt-mark showmanual | sort -u > /etc/dpkg-base-packages.txt
+# The packages baked in above for the restore are NOT part of the base list:
+# track-packages.sh keeps them in /data/agent-packages.txt, so they are still
+# restored if a later image drops them from the Dockerfile.
+RUN apt-mark showmanual | sort -u | grep -vxF -f /etc/offtangent-baked-packages.txt \
+       > /etc/dpkg-base-packages.txt
 
-# Install apt hook to auto-track packages installed at runtime
+# Install apt hooks to auto-track packages installed at runtime: Pre-Invoke
+# snapshots the installed packages (in /run), Post-Invoke updates the list and
+# drops only packages that this apt run uninstalled (see track-packages.sh).
+# Recommends are off for runtime installs too, so a package installed by the
+# agent looks the same as after the boot-time restore (--no-install-recommends).
 COPY track-packages.sh /usr/local/bin/track-packages.sh
 RUN chmod +x /usr/local/bin/track-packages.sh \
-    && echo 'DPkg::Post-Invoke {"/usr/local/bin/track-packages.sh";};' \
-       > /etc/apt/apt.conf.d/99track-packages
+    && printf '%s\n' \
+         'DPkg::Pre-Invoke {"/usr/local/bin/track-packages.sh --pre";};' \
+         'DPkg::Post-Invoke {"/usr/local/bin/track-packages.sh";};' \
+       > /etc/apt/apt.conf.d/99track-packages \
+    && echo 'APT::Install-Recommends "false";' \
+       > /etc/apt/apt.conf.d/81offtangent-no-recommends
 
 # Create non-root agent user with /workspace as home
 ARG USERNAME=agent

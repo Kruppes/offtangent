@@ -59,11 +59,11 @@ function seed(): number[] {
   return ids
 }
 
-function pageThrough(q: string, limit: number, between?: (page: number) => void): number[] {
+async function pageThrough(q: string, limit: number, between?: (page: number) => void): Promise<number[]> {
   const seen: number[] = []
   let cursor: string | undefined
   for (let page = 0; page < 50; page++) {
-    const res = searchMessages(db, 1, q, { limit, includeArchived: false, ...(cursor ? { cursor } : {}) })
+    const res = await searchMessages(db, 1, q, { limit, includeArchived: false, ...(cursor ? { cursor } : {}) })
     seen.push(...res.hits.map(h => h.messageId))
     between?.(page)
     if (!res.nextCursor) break
@@ -73,13 +73,13 @@ function pageThrough(q: string, limit: number, between?: (page: number) => void)
 }
 
 describe('search paging under bm25 drift', () => {
-  it('a message written between page 1 and 2 causes no gap and no repeat', () => {
+  it('a message written between page 1 and 2 causes no gap and no repeat', async () => {
     const ids = seed()
-    const reference = pageThrough('lantern', 10)
+    const reference = await pageThrough('lantern', 10)
     expect(reference).toHaveLength(60)
 
     let newcomer = 0
-    const seen = pageThrough('lantern', 10, (page) => {
+    const seen = await pageThrough('lantern', 10, (page) => {
       if (page === 0) {
         // A strong match plus a burst of rows that move N and the average length.
         newcomer = write('lantern lantern lantern lantern lantern lantern')
@@ -92,24 +92,24 @@ describe('search paging under bm25 drift', () => {
     expect(seen).toEqual(reference)
     // The newcomer waits for a fresh search instead of landing in the middle.
     expect(seen).not.toContain(newcomer)
-    expect(searchMessages(db, 1, 'lantern', { limit: 5, includeArchived: false }).hits[0]?.messageId).toBe(newcomer)
+    expect((await searchMessages(db, 1, 'lantern', { limit: 5, includeArchived: false })).hits[0]?.messageId).toBe(newcomer)
   })
 
-  it('the cursor carries the upper bound', () => {
+  it('the cursor carries the upper bound', async () => {
     seed()
-    const first = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
+    const first = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
     const cursor = decodeSearchCursor(first.nextCursor)!
     const max = (db.prepare('SELECT MAX(id) AS id FROM chat_messages').get() as { id: number }).id
     expect(cursor).toMatchObject({ m: 'fts', b: max })
   })
 
-  it('still accepts a cursor without the bound (W6b clients)', () => {
+  it('still accepts a cursor without the bound (W6b clients)', async () => {
     seed()
-    const first = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
+    const first = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
     const { b: _b, ...legacy } = decodeSearchCursor(first.nextCursor)!
     const old = encodeSearchCursor(legacy)
     expect(decodeSearchCursor(old)).not.toBeNull()
-    const second = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false, cursor: old })
+    const second = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false, cursor: old })
     expect(second.hits).toHaveLength(10)
     const firstIds = new Set(first.hits.map(h => h.messageId))
     expect(second.hits.some(h => firstIds.has(h.messageId))).toBe(false)
@@ -117,19 +117,19 @@ describe('search paging under bm25 drift', () => {
     expect(decodeSearchCursor(second.nextCursor)?.b).toEqual(expect.any(Number))
   })
 
-  it('continues sensibly when the cursor message was deleted meanwhile', () => {
+  it('continues sensibly when the cursor message was deleted meanwhile', async () => {
     seed()
-    const reference = pageThrough('lantern', 10)
-    const first = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
+    const reference = await pageThrough('lantern', 10)
+    const first = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
     const last = first.hits.at(-1)!.messageId
     db.prepare('DELETE FROM chat_messages WHERE id = ?').run(last)
-    const second = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false, cursor: first.nextCursor! })
+    const second = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false, cursor: first.nextCursor! })
     expect(second.hits.map(h => h.messageId)).toEqual(reference.slice(10, 20))
   })
 
-  it('rejects a bound that is not a positive integer', () => {
+  it('rejects a bound that is not a positive integer', async () => {
     seed()
-    const first = searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
+    const first = await searchMessages(db, 1, 'lantern', { limit: 10, includeArchived: false })
     const decoded = decodeSearchCursor(first.nextCursor)!
     for (const b of [0, -3, 1.5, 'x']) {
       expect(decodeSearchCursor(Buffer.from(JSON.stringify({ ...decoded, b })).toString('base64url'))).toBeNull()

@@ -7,6 +7,7 @@ import { getAgentSkillsDir, scopedAgentSkillsDir } from './agent-skills.js'
 import { loadSkills } from './skill-config.js'
 import { getConfigDir } from './config.js'
 import { getWorkspaceDir } from './workspace.js'
+import { isGoalRunnerFile } from './goal-progress.js'
 
 // Resolve existing ancestors, including symlinks, before checking a new path.
 // This is an application tool guard, NOT an OS sandbox (shell remains capable).
@@ -28,6 +29,8 @@ export function guardScopedWrites(tools: AgentTool[], getScope: () => ContextSco
     execute: async (id, args, signal, onUpdate) => {
       const input = args as { path?: string }
       const target = canonical(path.resolve(getWorkspaceDir(), input.path ?? ''))
+      // Goal mode §8: RUNNER.md belongs to the runner alone (PROGRESS.md is the task's).
+      if (isGoalRunnerFile(target)) throw new Error('RUNNER.md is written by the goal runner only; write your notes to PROGRESS.md.')
       const scope = getScope()
       const root = (scope ? resolveAgentMemoryDir(scope.agentId, { fallbackMemoryDir: memoryRoot }) : memoryRoot) ?? getMemoryDir()
       const allowed = scope ? [contextMemoryDir(root, scope), scopedAgentSkillsDir(scope)].map(canonical) : []

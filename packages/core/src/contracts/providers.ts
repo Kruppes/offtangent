@@ -192,10 +192,13 @@ export interface ProviderTypePresetContract {
   dynamicCatalog?: boolean
   /**
    * Set when the backend discovers this provider's models live on top of the
-   * bundled catalog (Kimi Code: `/coding/v1/models`). The Add Model dialog then
-   * loads `GET /api/providers/:id/live-models`, which refreshes the list first.
+   * bundled catalog; the value names the adapter (Kimi Code `/coding/v1/models`,
+   * Anthropic `/v1/models`, ChatGPT Codex `/backend-api/codex/models`, OpenAI
+   * `/v1/models`). The Add Model dialog then loads
+   * `GET /api/providers/:id/live-models`, which refreshes the list first and
+   * also returns `warnings` and `rejected` (filtered-out ids) of the last run.
    */
-  liveModels?: 'kimi-coding'
+  liveModels?: 'kimi-coding' | 'anthropic' | 'openai-codex' | 'openai'
   /** Provider-specific extra fields the UI should render generically. */
   extraFields?: ProviderExtraFieldDefContract[]
 }

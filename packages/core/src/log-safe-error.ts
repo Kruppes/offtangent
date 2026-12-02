@@ -1,4 +1,13 @@
 import { createHash } from 'node:crypto'
+import { isContextOverflow } from '@earendil-works/pi-ai'
+import type { AssistantMessage } from '@earendil-works/pi-ai'
+import { isDeterministicOverflowError } from './request-overflow-guard.js'
+
+function isOverflowText(text: string): boolean {
+  if (!text) return false
+  const probe = { role: 'assistant', stopReason: 'error', errorMessage: text, content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } } as unknown as AssistantMessage
+  try { return isContextOverflow(probe) } catch { return false }
+}
 
 /**
  * Map a thrown error to a fixed, log-safe class (review K0-K2-2, MAJOR-5).
@@ -18,6 +27,7 @@ export type LogSafeErrorClass =
   | 'network'
   | 'model_unavailable'
   | 'context_overflow'
+  | 'safety_refusal'
   | `http_${number}`
   | 'type_error'
   | 'syntax_error'
@@ -53,18 +63,189 @@ export function errorClass(err: unknown): LogSafeErrorClass {
 }
 
 /**
- * Class of a provider error that only exists as text (an assistant
- * `errorMessage`, the `error` field of a runtime chunk). Same classes as
- * {@link errorClass}, plus `context_overflow` so the user still learns that
- * the conversation got too long. Unknown text is plain `error`.
+ * pi-ai `rawStopReason` values that mean a provider safety filter ended the
+ * response: Anthropic `refusal`/`sensitive`, OpenAI-style `content_filter`
+ * (Responses: `incomplete.content_filter`), Google/Vertex safety finish reasons.
  */
-export function errorTextClass(text: string | null | undefined): LogSafeErrorClass {
-  const message = typeof text === 'string' ? text : ''
-  if (/context.{0,20}(length|window|limit|overflow)|prompt is too long|too many (input )?tokens|maximum context/i.test(message)) {
-    return 'context_overflow'
+const SAFETY_STOP_REASONS: ReadonlySet<string> = new Set([
+  'refusal', 'sensitive', 'content_filter', 'incomplete.content_filter',
+  'SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII',
+])
+
+/**
+ * Fallback when the structural stop reason is lost (thrown error, SSE `error`
+ * event): the fixed diagnostic texts pi-ai writes for a safety stop and the
+ * known provider refusal texts. Each pattern is ANCHORED to the start of a
+ * diagnostic head (see {@link diagnosticHeads}), so a text that merely QUOTES
+ * one of them ("Example documentation: \"The model refused ...\"") is not a
+ * refusal (review R2, blocker 2). Read only, never returned.
+ */
+const SAFETY_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^The model refused to complete the request\b/i,
+  /^Provider stopped with: (?:sensitive|refusal|SAFETY|PROHIBITED_CONTENT|BLOCKLIST|SPII)\s*$/,
+  /^Provider finish_reason: content_filter\s*$/,
+  /^Response incomplete: content_filter\s*$/,
+  // pi-ai OpenAI Responses SSE forms: `error` event -> "Error Code <code>: ...",
+  // `response.failed` -> "<code>: ..." (openai-responses-shared.js).
+  /^Error Code content_filter:/,
+  /^content_filter:/,
+  /^Cyber safeguards flagged this message\b/i,
+  /^[^.]{0,80}triggered restrictions on violative \w+ content\b/i,
+  /^[^.]{0,80}blocked under Anthropic'?s Usage Policy\b/i,
+  /^[^.]{0,80}flagged for possible cybersecurity risk\b/i,
+]
+
+/**
+ * The places a refusal diagnostic can START in a provider error text: the
+ * text itself, the text after a status prefix (`400 `, `400: `, `HTTP 400 `,
+ * `OpenAI API error (400): `), and the `error.message` / `message` field of a
+ * JSON error body behind such a prefix.
+ */
+function diagnosticHeads(message: string): string[] {
+  const heads = [message.trim()]
+  const rest = message
+    .replace(/^\s*(?:[\w .-]{1,40} API error \(\d{3}\):|(?:HTTP(?:\/[\d.]+)?\s+)?\d{3}:?)\s*/i, '')
+    .trim()
+  if (rest !== heads[0]) heads.push(rest)
+  if (rest.startsWith('{')) {
+    try {
+      const body = JSON.parse(rest) as { error?: { message?: unknown } | string; message?: unknown }
+      const inner = typeof body.error === 'object' && body.error !== null ? body.error.message : body.message
+      if (typeof inner === 'string') heads.push(inner.trim())
+    } catch {
+      // not JSON: the plain heads stay
+    }
   }
+  return heads
+}
+
+/**
+ * HTTP status classes that are never a safety verdict: auth (401/403), rate
+ * limit (429), server side (5xx incl. 529 overloaded). They keep their class
+ * (backoff, auth recovery, fallback) even when the body quotes a refusal text.
+ * A 400 is deliberately NOT here: a refusal can arrive as an HTTP 400 body.
+ */
+function isTransportStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 429 || (status >= 500 && status <= 599)
+}
+
+/**
+ * Status only where the text clearly states one: as the leading token (the
+ * Anthropic/OpenAI SDK form `<status> <body>`, also `HTTP 503 ...`) or after an
+ * explicit marker (`HTTP 503`, `status 503`, `status code 503`, `Error Code
+ * 503`, pi-ai's `... API error (503):`). A bare number inside free text
+ * ("Diagnostic reference: 502") is not a status.
+ */
+const LEADING_STATUS = /^\s*(?:HTTP(?:\/[\d.]+)?\s+)?(\d{3})(?=[\s:{,.]|$)/i
+const MARKED_STATUS = /\b(?:HTTP(?:\/[\d.]+)?|status(?:\s*code)?|error\s*code)\s*[:=]?\s*(\d{3})\b|\bAPI error \((\d{3})\)/i
+
+/** Rate-limit, overload, auth, timeout and network markers: fixed technical tokens, not prose. */
+const TRANSPORT_MARKERS: readonly RegExp[] = [
+  /rate.?limit|too many requests|\boverloaded(?:_error)?\b/i,
+  /authentication_error|permission_error|\bunauthori[sz]ed\b|invalid.{0,20}api.?key|invalid x-api-key/i,
+  /ETIMEDOUT|\btimed out\b|\btimeout\b/i,
+  /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|\bEPIPE\b|socket hang up|fetch failed|connection refused/i,
+]
+
+/** Status stated in the text (leading or marked), or null. */
+export function statedStatus(message: string): number | null {
+  const leading = LEADING_STATUS.exec(message)
+  if (leading) return Number(leading[1])
+  const marked = MARKED_STATUS.exec(message)
+  if (marked) return Number(marked[1] ?? marked[2])
+  return null
+}
+
+/** Class of a transport status: auth, rate limit, server side. */
+function transportStatusClass(status: number): LogSafeErrorClass {
+  if (status === 401 || status === 403) return 'auth'
+  if (status === 429) return 'rate_limited'
+  return `http_${status}`
+}
+
+/**
+ * THE classifier of a provider error that only exists as text (an assistant
+ * `errorMessage`, an SSE `error` event, the message of a thrown error whose
+ * structure is gone). Order (review R2, blocker 2):
+ * 1. the structural pi-ai `rawStopReason` (safety stop reasons);
+ * 2. our own fixed notice, by exact equality (idempotent re-sanitizing);
+ * 3. a stated transport status (401/403 auth, 429, 5xx/529) or transport
+ *    marker (auth, rate limit, overload, timeout, network) keeps its class;
+ * 4. a proven context overflow (guard marker, parsed provider overflow, or a
+ *    4xx other than 429 that pi-ai's overflow detector recognises) stays
+ *    `context_overflow`;
+ * 5. a known refusal diagnostic at the START of a diagnostic head;
+ * 6. a status-less overflow text (pi-ai overflow patterns);
+ * 7. everything else: the generic {@link errorClass}.
+ * A quoted refusal sentence never wins over 3 or 4.
+ */
+export function errorTextClass(text: string | null | undefined, rawStopReason?: string | null): LogSafeErrorClass {
+  if (typeof rawStopReason === 'string' && SAFETY_STOP_REASONS.has(rawStopReason)) return 'safety_refusal'
+  const message = typeof text === 'string' ? text : ''
+  if (message === SAFETY_REFUSAL_NOTICE) return 'safety_refusal'
+  const status = statedStatus(message)
+  if (status !== null && isTransportStatus(status)) return transportStatusClass(status)
+  if (isDeterministicOverflowError(message)) return 'context_overflow'
+  if (TRANSPORT_MARKERS.some(re => re.test(message))) return errorClass(new Error(message))
+  if (diagnosticHeads(message).some(head => SAFETY_REFUSAL_PATTERNS.some(re => re.test(head)))) return 'safety_refusal'
+  // A status-less overflow text (Anthropic `prompt is too long: ...` as a bare
+  // errorMessage): pi-ai's overflow detector, which skips throttling texts.
+  if (status === null && isOverflowText(message)) return 'context_overflow'
   return errorClass(new Error(message))
 }
+
+/**
+ * Structured class of a THROWN provider error, decided once at the runtime
+ * boundary and handed to the runner as `errorClass` on the error chunk
+ * (review R2, blocker 2): a structured HTTP status of a transport class, a
+ * timeout/abort error name or a network error code wins over any text in the
+ * message; the message goes through {@link errorTextClass} only after that.
+ */
+export function providerErrorClass(err: unknown): LogSafeErrorClass {
+  if (typeof err !== 'object' || err === null) return errorTextClass(typeof err === 'string' ? err : '')
+  const e = err as { name?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; code?: unknown }
+  const status = typeof e.status === 'number' ? e.status : typeof e.statusCode === 'number' ? e.statusCode : null
+  if (status !== null && isTransportStatus(status)) return transportStatusClass(status)
+  if (e.name === 'TimeoutError') return 'timeout'
+  if (e.name === 'AbortError') return 'aborted'
+  if (typeof e.code === 'string' && /^E(?:CONNREFUSED|CONNRESET|NOTFOUND|AI_AGAIN|PIPE)$/.test(e.code)) return 'network'
+  if (e.code === 'ETIMEDOUT') return 'timeout'
+  const message = typeof e.message === 'string' ? e.message : ''
+  // A structured 4xx whose message lacks the status prefix: give the overflow
+  // detector the status it needs.
+  if (status !== null && status >= 400 && status < 500 && statedStatus(message) === null
+    && isDeterministicOverflowError(`${status} ${message}`)) return 'context_overflow'
+  const cls = errorTextClass(message)
+  // A plain status of a non-transport class (400 etc.) stays visible.
+  if (cls === 'error' && status !== null && status >= 400 && status <= 599) return `http_${status}`
+  return cls
+}
+
+/** Whether a failed response was ended by a provider safety filter ({@link errorTextClass}). */
+export function isSafetyRefusal(text: string | null | undefined, rawStopReason?: string | null): boolean {
+  return errorTextClass(text, rawStopReason) === 'safety_refusal'
+}
+
+/** {@link isSafetyRefusal} for a thrown error ({@link providerErrorClass}). */
+export function isSafetyRefusalError(err: unknown): boolean {
+  return providerErrorClass(err) === 'safety_refusal'
+}
+
+/** Fixed public text for a provider error class (never provider text). */
+export function publicErrorForClass(cls: LogSafeErrorClass): string {
+  if (cls === 'safety_refusal') return SAFETY_REFUSAL_NOTICE
+  return `The model provider reported an error (${cls}).`
+}
+
+/**
+ * Fixed notice for a safety refusal. Requests in a strand carry its recent
+ * history, so asking again in the same strand will likely be declined again;
+ * the practical way out is a fresh strand with a short handoff. Single source
+ * of the wording (review R2, should 2).
+ */
+export const SAFETY_REFUSAL_NOTICE = "The provider's safety filter declined this request (safety_refusal). "
+  + 'It was not retried. Requests in this strand carry its recent history, so asking again here will likely be declined again. '
+  + 'Start a new strand with a short handoff instead.'
 
 /**
  * The one provider-error text a user ever sees (chat bubble, persisted error
@@ -73,8 +254,10 @@ export function errorTextClass(text: string | null | undefined): LogSafeErrorCla
  * the process (retry and auth classifiers) and is never shown, stored or
  * logged, because it can echo the request (= a dictation).
  */
-export function publicProviderError(text: string | null | undefined): string {
-  return `The model provider reported an error (${errorTextClass(text)}).`
+export function publicProviderError(text: string | null | undefined, rawStopReason?: string | null): string {
+  const cls = errorTextClass(text, rawStopReason)
+  if (cls === 'safety_refusal') return SAFETY_REFUSAL_NOTICE
+  return `The model provider reported an error (${cls}).`
 }
 
 /**

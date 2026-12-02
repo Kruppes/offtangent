@@ -124,6 +124,14 @@
                   >
                     {{ $t('email.sentLog.staleSending') }}
                   </p>
+                  <!-- H4: the earlier attempt may already be out. -->
+                  <p
+                    v-if="isUncertainDelivery(entry)"
+                    class="mt-1 text-2xs leading-5 text-destructive"
+                    data-testid="uncertain-delivery-warning"
+                  >
+                    {{ $t('email.sentLog.uncertain.short') }}
+                  </p>
                 </TableCell>
                 <TableCell class="max-w-xs truncate text-xs">{{ recipientSummary(entry) }}</TableCell>
                 <TableCell class="w-full max-w-0">
@@ -152,6 +160,16 @@
                       {{ $t('email.sentLog.actions.reject') }}
                     </Button>
                   </div>
+                  <!-- Delivery unclear (H4): no one-click resend; the dialog asks for confirmation. -->
+                  <Button
+                    v-else-if="isUncertainDelivery(entry)"
+                    size="sm"
+                    variant="outline"
+                    data-testid="uncertain-delivery-check"
+                    @click="selected = entry"
+                  >
+                    {{ $t('email.sentLog.uncertain.check') }}
+                  </Button>
                   <Button
                     v-else-if="entry.status === 'failed'"
                     size="sm"
@@ -183,17 +201,18 @@
       :open="!!selected"
       :entry="selected"
       :deciding="decidingId === selected?.id"
+      :save-edit="edit"
       @close="selected = null"
-      @decide="action => selected && decide(selected.id, action)"
+      @decide="(action, options) => selected && decide(selected.id, action, options)"
     />
   </div>
 </template>
 
 <script setup lang="ts">
 import type { EmailSendLogEntry } from '~/api/email'
-import { EMAIL_SEND_LOG_STATUSES } from '~/api/email'
+import { EMAIL_SEND_LOG_STATUSES, useEmailApi } from '~/api/email'
 import { useEmailSendLog } from '../composables/useEmailSendLog'
-import { decisionLabelKey, formatDateTime, isStaleSending, statusVariant } from '../sendLogFormat'
+import { decisionLabelKey, formatDateTime, isStaleSending, isUncertainDelivery, statusVariant } from '../sendLogFormat'
 import EmailSendLogDetailDialog from './EmailSendLogDetailDialog.vue'
 
 const {
@@ -207,6 +226,7 @@ const {
   hasActiveFilters,
   decidingId,
   decide,
+  edit,
   fetchEntries,
   loadMore,
   resetFilters,
@@ -220,7 +240,26 @@ watch(entries, list => {
   selected.value = list.find(entry => entry.id === selected.value!.id) ?? selected.value
 })
 
-onMounted(fetchEntries)
+// Deep link from Telegram / the chat card: /email?entry=<id> opens that mail.
+const route = useRoute()
+const emailApi = useEmailApi()
+
+async function openLinkedEntry(): Promise<void> {
+  const id = typeof route.query.entry === 'string' ? route.query.entry : ''
+  if (!id) return
+  const listed = entries.value.find(entry => entry.id === id)
+  if (listed) {
+    selected.value = listed
+    return
+  }
+  const result = await emailApi.getSendLogEntry(id).catch(() => null)
+  if (result) selected.value = result.entry
+}
+
+onMounted(async () => {
+  await fetchEntries()
+  await openLinkedEntry()
+})
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 watch(() => [filters.value.search, filters.value.recipient], () => {

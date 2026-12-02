@@ -46,7 +46,7 @@ export function registerTurnRetryChatChannel(deps: TurnRetryChatChannelDeps): Tu
 
   return {
     attachRetryAction: ({ error }) => {
-      if (!error.retryActionId || error.messageId === undefined) return
+      if (!error.retryActionId || error.messageId === undefined || error.cause === 'refusal') return
       deps.chatActions.attach({
         messageId: error.retryActionId,
         kind: TURN_RETRY_ACTION_KIND,

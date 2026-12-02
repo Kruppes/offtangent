@@ -77,6 +77,17 @@ describe('task policy matrix', () => {
     }
   })
 
+  it('runs long unattended coding and research at difficulty high with thinking high', () => {
+    // Loop paket 1 / B2: `high` reaches Anthropic as effort "high".
+    for (const kind of ['coding', 'research'] as const) {
+      expect(TASK_POLICY_MATRIX[kind].high, kind).toEqual({ tier: 'strong', thinking: 'high' })
+    }
+    expect(TASK_POLICY_MATRIX.research.low.thinking).toBe('low')
+    expect(TASK_POLICY_MATRIX.research.medium.thinking).toBe('medium')
+    expect(TASK_POLICY_MATRIX.coding.low.thinking).toBe('low')
+    expect(TASK_POLICY_MATRIX.coding.medium.thinking).toBe('medium')
+  })
+
   it('scales thinking monotonically with difficulty per kind', () => {
     const order = ['off', 'minimal', 'low', 'medium', 'high']
     for (const kind of TASK_POLICY_KINDS) {
@@ -99,6 +110,10 @@ describe('task policy matrix', () => {
     expect(isTaskPolicyExceptionModel('gpt-6-sol')).toBe(false)
     expect(isTaskPolicyExceptionModel('castrality-1')).toBe(false)
     expect(isTaskPolicyExceptionModel('fabled-model')).toBe(false)
+    expect(isTaskPolicyExceptionModel('claude-mythos-5-2')).toBe(true)
+    expect(isTaskPolicyExceptionModel('claude-mythos-5')).toBe(true)
+    expect(isTaskPolicyExceptionModel('mythosaurus-1')).toBe(false)
+    expect(isTaskPolicyExceptionModel('mythological-x')).toBe(false)
   })
 })
 

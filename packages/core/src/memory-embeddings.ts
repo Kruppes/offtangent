@@ -1,5 +1,6 @@
 import { loadConfig } from './config.js'
 import type { Database } from './database.js'
+import { readDbFor } from './db-read-pool.js'
 
 /**
  * Semantic embeddings for the fact memory, served by an OpenAI-compatible
@@ -234,26 +235,18 @@ export function bufferToEmbedding(blob: Buffer): Float32Array {
   return new Float32Array(new Uint8Array(blob).buffer, 0, Math.floor(blob.length / 4))
 }
 
-export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  const n = Math.min(a.length, b.length)
-  if (n === 0) return 0
-  let dot = 0
-  let normA = 0
-  let normB = 0
-  for (let i = 0; i < n; i++) {
-    dot += a[i]! * b[i]!
-    normA += a[i]! * a[i]!
-    normB += b[i]! * b[i]!
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB)
-  return denom === 0 ? 0 : dot / denom
-}
-
 /**
  * Fire-and-forget: embed one memory row and store the vector. Failures are
  * logged and the row simply stays lexical-only (picked up by the next
  * backfill run).
  */
+let memoryVectorEpoch = 0
+
+/** Call after any write to `memories.embedding`; search workers reload their cached vectors. */
+export function markMemoryVectorsChanged(): void {
+  memoryVectorEpoch++
+}
+
 export function embedMemoryBestEffort(db: Database, id: number, content: string): void {
   const settings = loadMemoryEmbeddingSettings()
   if (!settings.enabled) return
@@ -261,6 +254,7 @@ export function embedMemoryBestEffort(db: Database, id: number, content: string)
     .then((vectors) => {
       if (!vectors?.[0]) return
       db.prepare('UPDATE memories SET embedding = ? WHERE id = ?').run(embeddingToBuffer(vectors[0]), id)
+      markMemoryVectorsChanged()
     })
     .catch((err) => {
       console.warn(`[memory-embeddings] Failed to embed memory ${id} (${classifyEmbeddingFailure(err)})`)
@@ -274,8 +268,8 @@ export interface EmbeddingSearchHit {
 
 /**
  * Semantic search over embedded memory rows: embed the query, brute-force
- * cosine over stored vectors (fact memory is small — thousands of rows at
- * most, a few ms). Returns null when embeddings are unavailable.
+ * cosine over stored vectors. Loading and scoring run through ReadDb, off
+ * the event loop. Returns null when embeddings are unavailable.
  */
 export async function searchMemoriesByEmbedding(
   db: Database,
@@ -296,15 +290,13 @@ export async function searchMemoriesByEmbedding(
     params.push(options.userId)
   }
 
-  const rows = db.prepare(
-    `SELECT id, embedding FROM memories WHERE ${conditions.join(' AND ')}`
-  ).all(...params) as Array<{ id: number; embedding: Buffer }>
-
-  const limit = Math.max(1, Math.floor(options.limit ?? 10))
-  return rows
-    .map((row) => ({ id: row.id, score: cosineSimilarity(queryVector, bufferToEmbedding(row.embedding)) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
+  return readDbFor(db).vectorTopK({
+    sql: `SELECT id, embedding FROM memories WHERE ${conditions.join(' AND ')}`,
+    params,
+    query: queryVector,
+    limit: Math.max(1, Math.floor(options.limit ?? 10)),
+    epoch: memoryVectorEpoch,
+  }, { label: 'memory vector search' })
 }
 
 /**
@@ -336,6 +328,7 @@ export async function backfillMemoryEmbeddings(
       const vector = vectors[i]
       if (vector) update.run(embeddingToBuffer(vector), rows[i]!.id)
     }
+    markMemoryVectorsChanged()
     embedded += rows.length
   }
 

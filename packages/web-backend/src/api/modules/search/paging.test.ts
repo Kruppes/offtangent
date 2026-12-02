@@ -97,7 +97,7 @@ describe('GET /api/search paging', () => {
     expect([...seen].sort((x, y) => x - y)).toEqual([...ids].sort((x, y) => x - y))
 
     // Same total order as one unpaged query (internal call, no 50 cap).
-    const whole = searchMessages(db, 1, 'marigold', { limit: 500, includeArchived: false })
+    const whole = await searchMessages(db, 1, 'marigold', { limit: 500, includeArchived: false })
     expect(whole.hits.map(h => h.messageId)).toEqual(seen)
   })
 
@@ -118,16 +118,16 @@ describe('GET /api/search paging', () => {
     expect(Object.keys(res.body).sort()).toEqual(['hits', 'nextCursor', 'query', 'truncated'])
   })
 
-  it('pages the LIKE fallback by message id too', () => {
+  it('pages the LIKE fallback by message id too', async () => {
     const s = sessionManager.createThread('1', 'main', 'Symbols').id
     for (let i = 0; i < 12; i++) {
       db.prepare('INSERT INTO chat_messages (session_id, user_id, role, content, agent_id) VALUES (?, 1, ?, ?, ?)').run(s, 'user', `cost ${i} %% share`, 'main')
     }
-    const first = searchMessages(db, 1, '%%', { limit: 5, includeArchived: false })
+    const first = await searchMessages(db, 1, '%%', { limit: 5, includeArchived: false })
     expect(first.hits).toHaveLength(5)
     expect(decodeSearchCursor(first.nextCursor)?.m).toBe('like')
-    const second = searchMessages(db, 1, '%%', { limit: 5, includeArchived: false, cursor: first.nextCursor! })
-    const third = searchMessages(db, 1, '%%', { limit: 5, includeArchived: false, cursor: second.nextCursor! })
+    const second = await searchMessages(db, 1, '%%', { limit: 5, includeArchived: false, cursor: first.nextCursor! })
+    const third = await searchMessages(db, 1, '%%', { limit: 5, includeArchived: false, cursor: second.nextCursor! })
     const all = [...first.hits, ...second.hits, ...third.hits].map(h => h.messageId)
     expect(third.nextCursor).toBeNull()
     expect(all).toHaveLength(12)

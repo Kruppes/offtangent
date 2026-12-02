@@ -114,14 +114,65 @@ export function validateCronExpression(expression: string): string | null {
 }
 
 /**
+ * True when `date` (process-local wall clock, minute resolution) is a slot of
+ * the cron expression. Same day-of-month / day-of-week rule as
+ * {@link getNextRunTime}.
+ */
+export function cronMatches(fields: CronFields, date: Date): boolean {
+  if (!fields.minutes.includes(date.getMinutes())) return false
+  if (!fields.hours.includes(date.getHours())) return false
+  return cronDayMatches(fields, date)
+}
+
+/**
+ * True when the local calendar day of `date` is a day of the cron expression
+ * (month, day-of-month / day-of-week rule of {@link getNextRunTime}).
+ */
+export function cronDayMatches(fields: CronFields, date: Date): boolean {
+  if (!fields.months.includes(date.getMonth() + 1)) return false
+  const domMatch = fields.daysOfMonth.includes(date.getDate())
+  const dowMatch = fields.daysOfWeek.includes(date.getDay())
+  const domIsWild = fields.daysOfMonth.length === 31
+  const dowIsWild = fields.daysOfWeek.length === 7
+  if (domIsWild && dowIsWild) return true
+  if (domIsWild) return dowMatch
+  if (dowIsWild) return domMatch
+  return domMatch || dowMatch
+}
+
+/**
  * Calculate the next run time after `after` for the given cron fields.
  * Iterates forward minute-by-minute from `after` for up to 2 years.
+ *
+ * A local time that exists twice (DST fall back, 02:00–02:59 in
+ * Europe/Berlin) is ONE slot: its first occurrence. Searching from inside the
+ * repeated hour, the plain search lands on that first occurrence, which lies
+ * in the past; the search then continues after the repeated hour instead of
+ * returning a past instant (which left the cronjob without a timer). For any
+ * `after` where the plain search returns a future instant the result is
+ * unchanged.
  *
  * @param fields Parsed cron fields
  * @param after Date to search from (exclusive)
  * @returns Next matching Date, or null if none found within 2 years
  */
 export function getNextRunTime(fields: CronFields, after: Date = new Date()): Date | null {
+  let from = after
+  for (let i = 0; i < 4; i++) {
+    const next = getNextRunTimeRaw(fields, from)
+    if (!next || next.getTime() > after.getTime()) return next
+    // Past result: `from` lies in a repeated local hour. Continue at the end
+    // of the current absolute hour (offsets here are whole hours).
+    from = new Date(Math.floor(from.getTime() / 3_600_000) * 3_600_000 + 3_600_000 - 1)
+  }
+  return null
+}
+
+/**
+ * The plain forward search of {@link getNextRunTime} without the repeated-hour
+ * guard. Exported for tests only (comparison with the unchanged behaviour).
+ */
+export function getNextRunTimeRaw(fields: CronFields, after: Date = new Date()): Date | null {
   // Start from the next minute
   const next = new Date(after)
   next.setSeconds(0, 0)

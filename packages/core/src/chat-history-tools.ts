@@ -2,6 +2,7 @@ import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { Type } from 'typebox'
 import type { Database } from './database.js'
 import { normalizeFtsQuery } from './fts-utils.js'
+import { readDbFor } from './db-read-pool.js'
 import { resolveAgentReadScope } from './agent-read-scope.js'
 import { createLeanShield, leanSessionExcludeSql } from './lean-session-shield.js'
 import { isPrivateMcpSession, MCP_PRIVATE_HISTORY_NOTICE } from './mcp-egress.js'
@@ -188,13 +189,6 @@ export function createReadChatHistoryTool(options: ChatHistoryToolsOptions): Age
             baseParams.push(scope.agentId)
           }
         }
-        const toolCallQueryCondition =
-          'cm.id IN (' +
-          '  SELECT cm2.id FROM chat_messages cm2' +
-          '  INNER JOIN tool_calls tc ON tc.session_id = cm2.session_id' +
-          '  WHERE tc.input LIKE ? OR tc.output LIKE ?' +
-          ')'
-
         // Datetime filters — normalize to SQLite-compatible format
         if (start) {
           const normalized = normalizeDatetime(start)
@@ -283,54 +277,45 @@ export function createReadChatHistoryTool(options: ChatHistoryToolsOptions): Age
         const leanShield = createLeanShield(options.db)
         const leanQueryExclusion = leanShield.active && query ? [leanSessionExcludeSql('cm.session_id')] : []
 
-        let countConditions = [...baseConditions]
-        let countParams = [...baseParams]
-        let selectConditions = [...baseConditions]
-        let selectParams = [...baseParams]
-        let joinClause = ''
+        const conditions = [...baseConditions, ...leanQueryExclusion]
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+        let withClause = ''
+        let fromClause = 'FROM chat_messages cm'
+        let matchParams: unknown[] = []
         // `cm.id` is the tiebreaker everywhere: `timestamp` has second
         // resolution and several rows per second are the norm.
         let orderByClause = 'cm.timestamp ASC, cm.id ASC'
 
-        // Full-text query filter: match message content via FTS5 MATCH, with LIKE fallback for tool calls
+        // Full-text query: messages whose content matches, ranked, followed by
+        // every other message of a session whose tool calls match.
         if (query) {
           const ftsQuery = normalizeFtsQuery(query)
-          const pattern = `%${query}%`
-
-          countConditions = [
-            ...baseConditions,
-            ...leanQueryExclusion,
-            `(cm.id IN (SELECT rowid FROM chat_messages_fts WHERE chat_messages_fts MATCH ?) OR ${toolCallQueryCondition})`,
-          ]
-          countParams = [...baseParams, ftsQuery, pattern, pattern]
-
-          joinClause = `
-          LEFT JOIN (
-            SELECT rowid, bm25(chat_messages_fts) AS rank
-            FROM chat_messages_fts
-            WHERE chat_messages_fts MATCH ?
-          ) ranked_matches ON ranked_matches.rowid = cm.id`
-          selectConditions = [
-            ...baseConditions,
-            ...leanQueryExclusion,
-            `(ranked_matches.rowid IS NOT NULL OR ${toolCallQueryCondition})`,
-          ]
-          selectParams = [ftsQuery, ...baseParams, pattern, pattern]
+          withClause = `WITH ranked AS MATERIALIZED (
+            SELECT rowid AS id, bm25(chat_messages_fts) AS rank
+            FROM chat_messages_fts WHERE chat_messages_fts MATCH ?
+          ), hits AS (
+            SELECT id, rank FROM ranked
+            UNION ALL
+            SELECT cm2.id, NULL FROM chat_messages cm2
+            WHERE cm2.session_id IN (
+              SELECT tc.session_id FROM tool_calls tc
+              WHERE tc.id IN (SELECT rowid FROM tool_calls_fts WHERE tool_calls_fts MATCH ?)
+            ) AND cm2.id NOT IN (SELECT id FROM ranked)
+          )`
+          // CROSS JOIN pins the match set as the outer loop. Joined the other way
+          // round SQLite scanned the whole match set once per chat message: with
+          // 11k matches over 670k messages one call held the server for 190 s.
+          fromClause = 'FROM hits CROSS JOIN chat_messages cm ON cm.id = hits.id'
+          matchParams = [ftsQuery, ftsQuery]
           orderByClause =
-            'CASE WHEN ranked_matches.rank IS NULL THEN 1 ELSE 0 END ASC, ' +
-            'ranked_matches.rank ASC, cm.timestamp ASC, cm.id ASC'
+            'CASE WHEN hits.rank IS NULL THEN 1 ELSE 0 END ASC, ' +
+            'hits.rank ASC, cm.timestamp ASC, cm.id ASC'
         }
+        const queryParams = [...matchParams, ...baseParams]
 
-        const countWhereClause = countConditions.length > 0
-          ? `WHERE ${countConditions.join(' AND ')}`
-          : ''
-        const selectWhereClause = selectConditions.length > 0
-          ? `WHERE ${selectConditions.join(' AND ')}`
-          : ''
-
-        // Get total count
-        const countSql = `SELECT COUNT(*) as count FROM chat_messages cm ${countWhereClause}`
-        const { count: total } = options.db.prepare(countSql).get(...countParams) as { count: number }
+        const countSql = `${withClause} SELECT COUNT(*) as count ${fromClause} ${whereClause}`
+        const readDb = readDbFor(options.db)
+        const { count: total } = (await readDb.get<{ count: number }>(countSql, queryParams, { label: 'read_chat_history count' }))!
 
         if (total === 0) {
           const filterDesc = buildFilterDescription({ start, end, source, role, session_id, query })
@@ -343,16 +328,19 @@ export function createReadChatHistoryTool(options: ChatHistoryToolsOptions): Age
         // Fetch messages, ranked by FTS relevance when a query is provided.
         // LEFT JOIN sessions so the session source/type is available for
         // metadata-driven source labeling (replaces ID-prefix parsing).
-        const selectSql = `SELECT cm.id, cm.session_id, cm.user_id, cm.role, cm.content, cm.metadata, cm.timestamp,
+        // Tool rows carry metadata of up to a megabyte; only the small rows can
+        // hold the `username` this tool reads from it.
+        const selectSql = `${withClause}
+          SELECT cm.id, cm.session_id, cm.user_id, cm.role, cm.content,
+            CASE WHEN octet_length(cm.metadata) <= 8192 THEN cm.metadata END AS metadata, cm.timestamp,
             s.type as session_type, s.source as session_source
-          FROM chat_messages cm
+          ${fromClause}
           LEFT JOIN sessions s ON s.id = cm.session_id
-          ${joinClause}
-          ${selectWhereClause}
+          ${whereClause}
           ORDER BY ${orderByClause}
           LIMIT ? OFFSET ?`
 
-        const rows = options.db.prepare(selectSql).all(...selectParams, limit, offset) as ChatMessageRow[]
+        const rows = await readDb.all<ChatMessageRow>(selectSql, [...queryParams, limit, offset], { label: 'read_chat_history select' })
 
         // MCP egress gate (review 2 / B): rows of a strand with private
         // (local_only) MCP material are withheld whole from a non-local model;

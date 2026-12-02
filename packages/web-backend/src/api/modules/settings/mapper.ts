@@ -1,4 +1,7 @@
 import {
+  normalizeGoalPrivateEvaluation,
+  normalizeGoalDefaultsSettings,
+  normalizeMaxConcurrentChecks,
   DEFAULT_HEALTH_MONITOR_NOTIFICATION_TOGGLES,
   DEFAULT_MAX_CONCURRENT_TASKS,
   DEFAULT_MAX_CONCURRENT_TASKS_PER_PROVIDER,
@@ -123,6 +126,21 @@ function buildTasksResponse(settingsRaw: Record<string, unknown>) {
       enabled: (tasks.verification as Record<string, unknown> | undefined)?.enabled ?? true,
       providerId: (tasks.verification as Record<string, unknown> | undefined)?.providerId ?? '',
     },
+    goal: (() => {
+      const defaults = normalizeGoalDefaultsSettings(tasks.goal)
+      return {
+        privateEvaluation: normalizeGoalPrivateEvaluation((tasks.goal as Record<string, unknown> | undefined)?.privateEvaluation),
+        // null = no override, the built-in default applies.
+        defaultBudgetUsd: defaults.defaultBudgetUsd ?? null,
+        defaultBudgetUsdCron: defaults.defaultBudgetUsdCron ?? null,
+        defaultMaxRounds: defaults.defaultMaxRounds ?? null,
+        // null = built-in default (1); invalid stored values also read as null.
+        maxConcurrentChecks: (() => {
+          const raw = (tasks.goal as Record<string, unknown> | undefined)?.maxConcurrentChecks
+          return typeof raw === 'number' && normalizeMaxConcurrentChecks(raw) === raw ? raw : null
+        })(),
+      }
+    })(),
     backgroundThinkingLevel: tasks.backgroundThinkingLevel ?? 'off',
   }
 }
@@ -225,6 +243,7 @@ function buildRetryResponse(settingsRaw: Record<string, unknown>) {
     enabled: retry.enabled ?? DEFAULT_RETRY_SETTINGS.enabled,
     maxRetries: retry.maxRetries ?? DEFAULT_RETRY_SETTINGS.maxRetries,
     baseDelayMs: retry.baseDelayMs ?? DEFAULT_RETRY_SETTINGS.baseDelayMs,
+    ...(typeof retry.taskTransportRetries === 'number' ? { taskTransportRetries: retry.taskTransportRetries } : {}),
   }
 }
 

@@ -37,6 +37,9 @@ import {
   getFallbackModelId,
   getFallbackProvider,
   initDatabase,
+  attachReadPool,
+  detachReadPool,
+  startToolCallsFtsBackfill,
   injectSecretsIntoEnv,
   listCronjobsTool,
   listTasksTool,
@@ -60,6 +63,7 @@ import {
   TurnRunner,
   recoverOAuthAfterAuthFailure,
   resolveEffectiveModel,
+  readGoalDefaultsFromConfig,
 } from '@axiom/core'
 import type {
   BuiltinToolsConfig,
@@ -74,7 +78,7 @@ import type {
   TaskRuntimeTaskBoundary,
 } from '@axiom/core'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
-import { completeSimple, errorClass, logBackgroundUsage, publicProviderError } from '@axiom/core'
+import { completeSimple, errorClass, logBackgroundUsage, publicProviderError, SAFETY_REFUSAL_NOTICE } from '@axiom/core'
 // W5/P3: close out feed-only outcomes that are too old to still announce.
 import { archivePendingTaskNotices } from '@axiom/core'
 import { getCurrentTaskAgentId, getCurrentTaskExecutionContext, resolveTaskDefaultProvider as resolveTaskDefaultProviderChain } from '@axiom/core'
@@ -92,6 +96,7 @@ import { createLiveModelRefresher, createOllamaTagWarmup, loadProviders as loadP
 import type { LiveModelRefresher } from '@axiom/core'
 import type { OllamaTagWarmup } from '@axiom/core'
 import { publishBoardUpdate } from '../board-publish.js'
+import { handOverCatchupReport } from '../cron-catchup-report.js'
 import { randomUUID } from 'node:crypto'
 import { createTelegramBot, createTelegramBotPool } from '@axiom/telegram'
 import type { TelegramBot, TelegramBotPool, TelegramChatEvent } from '@axiom/telegram'
@@ -100,7 +105,7 @@ import { registerInteractionBroadcast } from '../interaction-broadcast.js'
 import { registerCanvasViewBroadcast } from '../canvas-view-broadcast.js'
 import { createVoiceReplyHook } from '../voice-reply-hook.js'
 import { deliverTaskFile } from '../task-file-delivery.js'
-import { TaskInjectionTranscript } from '../task-injection-response.js'
+import { isTaskInjectionRefusal, TaskInjectionTranscript } from '../task-injection-response.js'
 import { ChatActionRegistry } from '../chat-actions.js'
 import { registerEmailApprovalChatChannel } from '../email-approval-chat.js'
 import { registerTurnRetryChatChannel } from '../turn-retry-chat.js'
@@ -117,6 +122,7 @@ import { PushDeviceRegistry } from '../push/device-registry.js'
 import { FcmClient, resolveServiceAccountFile } from '../push/fcm-client.js'
 import { PushSender, resolvePresencePolicy, resolvePreviewChars } from '../push/sender.js'
 import { sendTaskDoorbell, sendTurnDoorbell } from '../push/triggers.js'
+import { registerMailApprovalPush } from '../push/mail-approval.js'
 import { ClockNotifier, resolveClockWakeConfig } from '../api/modules/clock-device/notifier.js'
 import { broadcastTaskActivity } from '../task-activity.js'
 import {
@@ -129,6 +135,7 @@ import { deliverSubtaskResultToParent, routeTaskOutcome } from '../task-outcome.
 import { logBootStepDuration, timeBootStep } from './boot-stall-monitor.js'
 import {
   enqueueTaskInjection,
+  getTaskInjection,
   abandonTaskInjection,
   DEFAULT_HEURISTICS,
   markTaskInjectionAttempt,
@@ -507,6 +514,8 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
 
   logger.log('[axiom] Initializing database...')
   const db = initDatabase()
+  attachReadPool(db, { logger })
+  let toolCallsFtsBackfill: ReturnType<typeof startToolCallsFtsBackfill> | null = null
 
   logger.log('[axiom] Ensuring config templates...')
   ensureConfigTemplates()
@@ -767,6 +776,10 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
   } else if (process.env.CLOCK_WAKE_URL?.trim()) {
     logger.warn(`[clock] Wake calls off: ${clockWake.reason}`)
   }
+  // Mail approvals ring the phone and withdraw the notification once any
+  // channel decided. Without Firebase this is the same logged no-op as every
+  // other doorbell.
+  const unregisterMailApprovalPush = registerMailApprovalPush({ db, sender: pushSender })
   if (!pushSender.isConfigured()) {
     logger.log('[push] No FCM service account found, push notifications are off')
   } else if (pushPresencePolicy !== 'off' || pushPreviewChars > 0) {
@@ -1035,9 +1048,19 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
     return true
   }
 
-  function handleTaskNotification(taskId: string, injection: string, taskRuntime: TaskRuntimeTaskBoundary, _agentIdFromTask: string | null): void {
+  /**
+   * Routes one task outcome. With a goal `deliveryKey` the returned promise
+   * settles only once the channel delivery (parent resume, feed row,
+   * injection row) is done and REJECTS on a failure, so the goal outbox
+   * acknowledges nothing early and retries a failed delivery (review R1/R6).
+   * Without a key (every non-goal task) the result is fire-and-forget as before.
+   */
+  function handleTaskNotification(taskId: string, injection: string, taskRuntime: TaskRuntimeTaskBoundary, _agentIdFromTask: string | null, deliveryKey?: string): Promise<void> | undefined {
     const task = taskRuntime.getById(taskId)
-    if (!task) return
+    if (!task) {
+      if (deliveryKey) throw new Error(`goal delivery ${deliveryKey}: task ${taskId} not found`)
+      return undefined
+    }
 
     // The runner reports the EXECUTION persona in its callback. Delivery must
     // use the delegated caller from the persisted row instead, otherwise a
@@ -1057,13 +1080,13 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       // marked delivered); it is neither delivered to a parent, a strand, a
       // feed nor Telegram under a guessed identity.
       logger.error(`[axiom] Task ${taskId}: outcome not delivered, task ownership lineage is invalid`)
-      return
+      return undefined
     }
 
     // Strand or feed (SPEC 2.9). `routeTaskOutcome` decides from the task's
     // own lineage; everything below is the machinery it needs, unchanged in
     // behaviour for a task that came out of a strand.
-    routeTaskOutcome({
+    const routed = routeTaskOutcome({
       db,
       chatEventBus,
       logger: { warn: (msg, ...args) => logger.warn(msg, ...args), error: (msg, ...args) => logger.error(msg, ...args) },
@@ -1071,7 +1094,7 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       hasActiveWebSocket: (uid: number) => wsChatPresenceChecker?.(uid) ?? false,
       deliverToParent: ({ parentTask, injection: payload }) =>
         deliverSubtaskResultToParent(taskRuntime, parentTask, task.id, payload),
-      injectIntoStrand: ({ injection: payload, userId: targetUserId, agentId, strandId }) => {
+      injectIntoStrand: ({ injection: payload, userId: targetUserId, agentId, strandId, deliveryKey: key }) => {
         // Persist first, deliver second (W4). The row — not the Map — is what
         // survives a container restart, and it is written even when there is
         // no agent core yet: the sweeper delivers it as soon as one exists.
@@ -1080,6 +1103,8 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
         let row: TaskInjectionRow | null = null
         try {
           row = enqueueTaskInjection(db, {
+            // Goal outbox id as row id (review M4): a replay cannot insert twice.
+            ...(key ? { id: key } : {}),
             taskId: task.id,
             kind: 'task_result',
             userId: targetUserId,
@@ -1090,10 +1115,15 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
         } catch (err) {
           logger.error(`[axiom] Failed to persist task injection for ${taskId}:`, err)
         }
+        // Goal outbox replay: the row with this key exists, the sweeper owns it.
+        if (!row && key && getTaskInjection(db, key)) return
         if (row) {
           deliverInjectionRun(row)
           return
         }
+        // Review R6: a keyed goal delivery fails closed — the outbox keeps the
+        // entry and retries; no undurable side channel.
+        if (key) throw new Error(`goal delivery ${key}: task injection not persisted`)
         // Fail open: a broken queue must not swallow the result. Deliver it
         // exactly as the pre-W4 code did, without durability.
         deliverInjectionRun(
@@ -1118,7 +1148,11 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       userId,
       agentId: effectiveAgentId,
       durationMinutes,
-    }).catch(err => logger.error(`[axiom] Failed to route task ${taskId} outcome:`, err))
+      deliveryKey,
+    })
+    if (deliveryKey) return routed.then(() => undefined)
+    routed.catch(err => logger.error(`[axiom] Failed to route task ${taskId} outcome:`, err))
+    return undefined
   }
 
   /**
@@ -1270,12 +1304,12 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       // without this, weaker models resolve `memory/...` relative to
       // /workspace and read nothing (nightly consolidation no-op incident).
       memoryDir: getMemoryDir(),
-      onTaskComplete: (taskId: string, injection: string, agentId: string | null) => {
-        handleTaskNotification(taskId, injection, taskRuntime.tasks, agentId)
-      },
-      onTaskPaused: (taskId: string, injection: string, agentId: string | null) => {
-        handleTaskNotification(taskId, injection, taskRuntime.tasks, agentId)
-      },
+      // Review R1: return the routing promise, so a goal outbox entry is
+      // acknowledged only after its asynchronous delivery settled.
+      onTaskComplete: (taskId: string, injection: string, agentId: string | null, delivery?: { key: string }) =>
+        handleTaskNotification(taskId, injection, taskRuntime.tasks, agentId, delivery?.key),
+      onTaskPaused: (taskId: string, injection: string, agentId: string | null, delivery?: { key: string }) =>
+        handleTaskNotification(taskId, injection, taskRuntime.tasks, agentId, delivery?.key),
       onStatusUpdate: (taskId: string, statusMessage: string, details) => {
         handleStatusUpdateNotification(taskId, statusMessage, details, taskRuntime.tasks)
         const task = taskRuntime.tasks.getById(taskId)
@@ -1323,6 +1357,39 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       // Cronjob tasks can be pinned via modelPolicy.roles["task:cronjob"].
       getDefaultProvider: () => getTaskDefaultProvider(null, 'cronjob'),
       resolveProvider,
+      // Goal mode for cronjobs (Spec v2 §2.2).
+      goal: { maxDurationMinutes: taskSettings.maxDurationMinutes, systemMaxDurationMinutes: taskSettings.maxDurationMinutes * 2, getDefaults: readGoalDefaultsFromConfig },
+      // Catch-up of missed slots (plan scheduler-catchup): one bundled report
+      // per occasion into the feed (+ doorbell) and to the `main` Telegram bot.
+      // Delivered = the cron_report feed item is written (review 3, R1): the
+      // boolean goes back synchronously, so the scheduler clears its outbox
+      // right after the write; Telegram (off on most instances) never counts.
+      onCatchupReport: (report) => {
+        const handover = handOverCatchupReport({
+          db,
+          chatEventBus,
+          getPushSender: () => pushSender,
+          getTelegram: () => {
+            const bot = resolveTelegramBotForAgent('main')
+            return bot
+              ? {
+                  getChatId: (userId: number) => bot.getTelegramChatIdForUser(userId),
+                  send: (chatId: number | string, html: string) => bot.sendTaskNotification(chatId, html),
+                }
+              : null
+          },
+          userId: 1,
+          logger,
+        }, report)
+        void handover.telegram.then(telegram => {
+          if (handover.feedItemId) {
+            logger.log(`[axiom] Catch-up report delivered (feed ${handover.feedItemId}, doorbell ${handover.doorbell}, telegram ${telegram})`)
+          } else {
+            logger.warn(`[axiom] Catch-up report NOT delivered: feed write failed (attempt ${report.attempt ?? 1}, telegram ${telegram}); the scheduler keeps it and retries`)
+          }
+        }).catch(() => { /* logging only */ })
+        return handover.feedItemId !== null
+      },
       onInjection: (scheduledTask) => {
         const userId = 1
         const deliveryResults: string[] = []
@@ -1466,6 +1533,17 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
     // SPEC 11.6: context_mode selected/fork read the strand from the DB.
     db,
     contextBudgetTokens: taskSettings.contextBudgetTokens,
+    // Goal mode: owner overrides of budget/rounds (`tasks.goal.*`), read live per call.
+    getGoalDefaults: readGoalDefaultsFromConfig,
+    // Goal mode (Spec v2 §2): default context budget = 2 × the routed model's
+    // window. Unknown window → the goal validator's fixed fallback.
+    resolveContextWindow: (provider: ProviderConfig, modelId: string): number | null => {
+      try {
+        return buildModel(provider, modelId || undefined).contextWindow ?? null
+      } catch {
+        return null
+      }
+    },
   }
 
   // Background tasks never have an active interactive session, so
@@ -1714,6 +1792,8 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
     taskRuntime: cronjobSchedulesForTools,
     // Attribute new cronjobs to the persona whose runtime invoked the tool.
     getCurrentAgentId: () => agentCore?.getCurrentToolAgentId(),
+    // Goal mode for cronjobs (Spec v2 §2.2): same duration bounds as create_task.
+    goal: { maxDurationMinutes: taskSettings.maxDurationMinutes, systemMaxDurationMinutes: taskSettings.maxDurationMinutes * 2, getDefaults: readGoalDefaultsFromConfig },
   }
 
   // Exclusive tools for the interactive agent only.
@@ -2273,7 +2353,47 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
         // interactive turn's: without it the answer arrives and the file it
         // talks about does not. No `messageId` — the row is written on `done`,
         // so the card belongs to the reaction that is still streaming.
-        for (const upload of streamState.record(chunk)) {
+        const wasRefused = streamState.refused
+        // A refusal is terminal for the channels (review R3, should 1): after
+        // the first refusal frame nothing of this turn but its `done` reaches
+        // a client, so a second refusal (or any late chunk) is neither
+        // broadcast again nor collected into the answer.
+        if (wasRefused && chunk.type !== 'done') return
+        const recordedUploads = streamState.record(chunk)
+        if (!wasRefused && streamState.refused) {
+          // Terminal already at the refusal's error frame (review R2, should
+          // 3): a restart between `error` and `done` must not leave the row
+          // `pending` for the boot resume / sweeper. Idempotent (the UPDATE
+          // only touches `pending` rows); the `done` branch repeats it as a no-op.
+          try {
+            abandonTaskInjection(db, injectionId, 'safety_refusal')
+          } catch (err) {
+            logger.error(`[axiom] Failed to abandon refused task injection ${injectionId}:`, err)
+          }
+          // The fixed notice exactly once, as a typed error row in the
+          // strand's history and, by the channel rules, on Telegram (review R2,
+          // should 1). No task id on the Telegram send: no feedback keyboard,
+          // and a refusal never gets a Retry action.
+          try {
+            const notice = streamState.persistRefusalNotice(db, {
+              sessionId: persistSessionId,
+              userId: pendingMeta.userId,
+              agentId: pendingMeta.agentId,
+            })
+            const refusalBot = resolveTelegramBotForAgent(pendingMeta.agentId)
+            const sendRefusal = taskSettings.telegramDelivery === 'always'
+              || (taskSettings.telegramDelivery === 'auto' && !(wsChatPresenceChecker?.(pendingMeta.userId) ?? false))
+            const refusalChatId = refusalBot && sendRefusal ? refusalBot.getTelegramChatIdForUser(pendingMeta.userId) : null
+            if (refusalBot && refusalChatId) {
+              refusalBot.sendFormattedMessage(refusalChatId, notice.content).catch(err => {
+                logger.error(`[axiom] Failed to send the refusal notice of injection ${injectionId} to Telegram:`, err)
+              })
+            }
+          } catch (err) {
+            logger.error(`[axiom] Failed to persist the refusal notice of injection ${injectionId}:`, err)
+          }
+        }
+        for (const upload of recordedUploads) {
           chatEventBus.broadcast({
             type: 'attachment',
             userId: pendingMeta.userId,
@@ -2297,7 +2417,11 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
           }
 
           // Route the Telegram delivery to the persona's own bot.
-          const resolvedBot = resolveTelegramBotForAgent(pendingMeta.agentId)
+          // A refused injection has no normal Telegram output (review R3,
+          // should 1): the fixed notice went out once at the error frame; a
+          // buffered partial answer with the task id (feedback keyboard)
+          // would present a stopped reaction as a finished one.
+          const resolvedBot = streamState.refused ? null : resolveTelegramBotForAgent(pendingMeta.agentId)
           if (resolvedBot && responseText) {
             const shouldSend =
               taskSettings.telegramDelivery === 'always' ||
@@ -2327,7 +2451,8 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
             // Task injections do not run through the TurnRunner, so they need
             // their own call into the same hook.
             injectionDoneMessageId = injectionMessageId
-            if (injectionMessageId !== null) {
+            // A refused, incomplete answer is not read out (review R3, should 1).
+            if (injectionMessageId !== null && !streamState.refused) {
               void voiceReplyHook.handle({
                 messageId: injectionMessageId,
                 userId: pendingMeta.userId,
@@ -2355,9 +2480,11 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
             toolIsError: chunk.toolIsError,
             // Never the raw provider text (review K0-K2-4 #2): a fixed notice
             // of the runtime as it is, a provider error as fixed text + class.
-            error: chunk.type === 'error' && chunk.rawError === undefined && chunk.error !== undefined
-              ? publicProviderError(chunk.error)
-              : chunk.error,
+            error: chunk.type === 'error' && isTaskInjectionRefusal(chunk)
+              ? SAFETY_REFUSAL_NOTICE
+              : chunk.type === 'error' && chunk.rawError === undefined && chunk.error !== undefined
+                ? publicProviderError(chunk.error)
+                : chunk.error,
             telegramDelivered: chunk.type === 'done' ? streamState.telegramDelivered : undefined,
             isTaskInjection: true,
             ...(chunk.type === 'done' && injectionDoneMessageId !== null ? { messageId: injectionDoneMessageId } : {}),
@@ -2371,7 +2498,12 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
           // finished. A turn that carried an `error` chunk is NOT acked — it
           // stays pending so the sweeper re-delivers it later.
           try {
-            if (streamState.failed) {
+            if (streamState.refused) {
+              // Terminal (review 2026-11-22, blocker 3): a refused injection
+              // is abandoned, never re-delivered; the user saw the notice once.
+              abandonTaskInjection(db, injectionId, 'safety_refusal')
+              logger.warn(`[axiom] Task injection ${injectionId} declined by the provider safety filter; abandoned, not re-delivered`)
+            } else if (streamState.failed) {
               markTaskInjectionFailed(db, injectionId, 'injection turn ended with an error chunk')
               logger.warn(`[axiom] Task injection ${injectionId} failed mid-turn; keeping it queued for re-delivery`)
             } else {
@@ -3022,6 +3154,7 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
     homeAssistantMqtt.start()
     ollamaTagWarmupService.start()
     liveModelRefreshService.start()
+    toolCallsFtsBackfill = startToolCallsFtsBackfill(db, { logger })
   }
 
   return {
@@ -3065,6 +3198,7 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
     },
     stopBackgroundServices: async () => {
       backgroundServicesStopped = true
+      toolCallsFtsBackfill?.stop()
       // Synchronous timer stops first: nothing below the first await may
       // still fire the Ollama warm-up interval.
       ollamaTagWarmupService.stop()
@@ -3081,6 +3215,7 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
       unregisterTelegramEmailApproval?.()
       unregisterTelegramEmailApproval = null
       unregisterEmailApprovalChat()
+      unregisterMailApprovalPush()
       retryChatChannel?.unregister()
       retryChatChannel = null
 
@@ -3102,6 +3237,8 @@ export async function createRuntimeComposition(options: RuntimeCompositionOption
         }
         telegramBot = null
       }
+
+      await detachReadPool(db)
     },
   }
 }

@@ -1,6 +1,6 @@
 import type { Api, AssistantMessage, Model } from '@earendil-works/pi-ai'
 import { getDatabase, type Database } from './database.js'
-import { errorTextClass } from './log-safe-error.js'
+import { errorTextClass, isSafetyRefusal } from './log-safe-error.js'
 import { estimateCost } from './provider-config.js'
 import { logTokenUsage } from './token-logger.js'
 
@@ -35,6 +35,7 @@ export type BackgroundUsagePurpose =
   | 'stt_rewrite'
   | 'task_review'
   | 'task_plan_draft'
+  | 'goal_evaluation'
   | 'ha_relay'
 
 export interface BackgroundUsageContext {
@@ -98,7 +99,11 @@ export function logBackgroundUsage(
       agentId: ctx.agentId ?? null,
       contextWindow: model?.contextWindow ?? null,
       // Class only: the provider text can echo the prompt.
-      error: errorMessage ? errorTextClass(errorMessage) : (response.stopReason === 'error' ? 'Unknown model error' : null),
+      error: errorMessage
+        ? errorTextClass(errorMessage, response.rawStopReason)
+        : (response.stopReason === 'error'
+            ? (isSafetyRefusal(null, response.rawStopReason) ? 'safety_refusal' : 'Unknown model error')
+            : null),
     })
   } catch {
     errorCount++

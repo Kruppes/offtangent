@@ -16,7 +16,32 @@ services:
     volumes:
       - axiom-data:/data
       - axiom-workspace:/workspace
+      # Goal mode (Spec v2 §4): approved check definitions. HOST directory,
+      # mounted READ-ONLY: the agent owns /data and has sudo in the container,
+      # so approvals must not be writable from inside. Container root has no
+      # CAP_SYS_ADMIN and cannot remount it. The runtime refuses every goal
+      # check if this path is missing or not a read-only mount. The operator writes
+      # definitions on the host: node scripts/goal-check-admin.mjs --dir
+      # $GOAL_CHECKS_HOST_DIR approve <draft.json>
+      # (directory owned by the host admin, mode 0755, files 0644).
+      # Goal mode is OFF unless the host is set up (S16, docs/goal-mode-sandbox.md):
+      # unset, the source is the empty named volume goal-checks-off (no
+      # approved checks, nothing created on the host), so a deploy without goal
+      # setup starts exactly like before the goal merge.
+      - ${GOAL_CHECKS_HOST_DIR:-goal-checks-off}:/etc/axiom/goal-checks:ro
+      # Goal mode (S3b): checks run in the goal-check sidecar below, never in
+      # this container (no bwrap here, no extra security_opt). The app only
+      # shares the worktree area and the socket directory with it. Without the
+      # sidecar (profile "goal" not enabled) both volumes stay empty.
+      - goal-worktrees:/workspace/goal-worktrees
+      - goal-check-sock:/run/goal-checks
+      # Unset = /dev/null: an empty token, so every goal check is refused
+      # (fail closed). Never a relative default here: Docker would create a
+      # missing short-syntax bind source as a root-owned DIRECTORY.
+      - ${GOAL_CHECK_TOKEN_FILE:-/dev/null}:/run/secrets/goal-check-token:ro
     environment:
+      - AXIOM_GOAL_CHECK_SIDECAR_SOCKET=/run/goal-checks/goal-checks.sock
+      - AXIOM_GOAL_CHECK_SIDECAR_TOKEN_FILE=/run/secrets/goal-check-token
       # Seeds the default agent timezone (system prompt, memory, heartbeat
       # scheduling) and the container's OS clock. Overridable at runtime via
       # Settings → Agent → Timezone.
@@ -35,6 +60,18 @@ services:
       # provider, so an empty value falls back to the request host and breaks as
       # soon as a proxy rewrites it.
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      # Optional extra absolute path root (inside the container) under which
+      # written paths may appear in a task's abort HANDOFF, e.g. a mounted
+      # storage share. Empty means only the built-in roots. See
+      # packages/core/src/task-budget.ts (HANDOFF_PATH_ROOTS).
+      - OFFTANGENT_HANDOFF_PATH_ROOT=${OFFTANGENT_HANDOFF_PATH_ROOT:-}
+      # Mail approval: extra roots (colon-separated, absolute) a workspace
+      # attachment may resolve to through a symlink, e.g. the share holding
+      # projects symlinked into the workspace. Size limits of a held mail's
+      # attachments in MB (per file / per mail). See docs/reference/env-vars.md.
+      - EMAIL_ATTACHMENT_EXTRA_ROOTS=${EMAIL_ATTACHMENT_EXTRA_ROOTS:-}
+      - EMAIL_APPROVAL_MAX_ATTACHMENT_MB=${EMAIL_APPROVAL_MAX_ATTACHMENT_MB:-}
+      - EMAIL_APPROVAL_MAX_TOTAL_ATTACHMENTS_MB=${EMAIL_APPROVAL_MAX_TOTAL_ATTACHMENTS_MB:-}
       # Push notifications for the companion app (docs/reference/push-api.md).
       # Path INSIDE the container to a Firebase service account JSON. No file
       # there means the sender is off and every doorbell is a no-op. The file
@@ -75,6 +112,51 @@ services:
   #   environment:
   #     - WHISPER__MODEL=Systran/faster-whisper-large-v3
 
+  # Goal-mode check sidecar (S3b, docs/goal-mode-sandbox.md). Runs approved
+  # checks under bubblewrap. Sees no /data and no /etc/axiom of the app; only
+  # the worktree area, the read-only approval directory and the socket.
+  # Needs the host AppArmor profile `offtangent-goal-check` (install once, see
+  # the doc). NEVER privileged, NEVER CAP_SYS_ADMIN: cap_drop ALL.
+  # OPT-IN (S16): only started/built with `docker compose --profile goal ...`
+  # or COMPOSE_PROFILES=goal in .env, after the host setup in the doc
+  # (GOAL_CHECKS_HOST_DIR, GOAL_CHECK_TOKEN_FILE, AppArmor profile). The app
+  # never depends on it: without it every goal check is refused.
+  goal-check:
+    profiles: ["goal"]
+    build:
+      context: .
+      dockerfile: sidecar/goal-check/Dockerfile
+    image: ${GOAL_CHECK_IMAGE_REF:-offtangent-goal-check:local}
+    container_name: ${CONTAINER_NAME:-offtangent}-goal-check
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      # user namespaces + mounts for bwrap; everything else = docker default
+      - seccomp=./sidecar/goal-check/seccomp-goal-check.json
+      - apparmor=offtangent-goal-check
+      # Docker masks parts of /proc (kcore, sysrq-trigger, ...) with bind
+      # mounts; the kernel then refuses the fresh /proc of bwrap's PID
+      # namespace. The AppArmor profile denies writes to those paths instead.
+      - systempaths=unconfined
+    tmpfs:
+      - /tmp:size=512m
+    mem_limit: ${GOAL_CHECK_MEM_LIMIT:-4g}
+    pids_limit: 512
+    volumes:
+      - goal-worktrees:/workspace/goal-worktrees
+      - goal-check-sock:/run/goal-checks
+      # Same defaults as the app: unset = empty approvals and an empty token,
+      # and the sidecar refuses to start (token < 32 characters). Set both in
+      # .env before enabling the profile.
+      - ${GOAL_CHECKS_HOST_DIR:-goal-checks-off}:/etc/goal-checks:ro
+      - ${GOAL_CHECK_TOKEN_FILE:-/dev/null}:/run/secrets/goal-check-token:ro
+    environment:
+      - GOAL_SIDECAR_TOKEN_FILE=/run/secrets/goal-check-token
+      - AXIOM_GOAL_CHECK_MAX_CONCURRENT=${GOAL_CHECK_MAX_CONCURRENT:-1}
+
   # Uncomment to enable local Ollama for running local LLM models
   # ollama:
   #   image: ollama/ollama:latest
@@ -96,5 +178,10 @@ services:
 volumes:
   axiom-data:
   axiom-workspace:
+  goal-worktrees:
+  goal-check-sock:
+  # Stand-in for GOAL_CHECKS_HOST_DIR when it is unset: stays empty, mounted
+  # read-only, so goal mode has no approved checks.
+  goal-checks-off:
   # ollama-data:
   # whisper-data:

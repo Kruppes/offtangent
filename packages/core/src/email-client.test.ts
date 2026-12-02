@@ -137,6 +137,22 @@ describe('isUnknownSendOutcome (M4)', () => {
     expect(isUnknownSendOutcome({ code: 'ESOCKET', message: 'self-signed certificate' })).toBe(false)
   })
 
+  it('reads nodemailer\'s wrapped connect errors as "nothing was sent" (H4)', () => {
+    // nodemailer replaces `code` with ESOCKET but keeps syscall and message.
+    expect(isUnknownSendOutcome({ code: 'ESOCKET', command: 'CONN', syscall: 'connect', message: 'connect ECONNREFUSED 127.0.0.1:1' })).toBe(false)
+    expect(isUnknownSendOutcome({ code: 'EDNS', command: 'CONN', message: 'getaddrinfo ENOTFOUND smtp.invalid' })).toBe(false)
+    expect(isUnknownSendOutcome({ code: 'ETLS', command: 'STARTTLS', message: 'Error upgrading connection with STARTTLS' })).toBe(false)
+    expect(isUnknownSendOutcome({ code: 'EENVELOPE', command: 'RCPT TO', message: "Can't send mail - all recipients were rejected" })).toBe(false)
+  })
+
+  it('treats a connection closed or reset by nodemailer mid-session as UNKNOWN (H4)', () => {
+    // nodemailer reports both with command CONN, even after DATA.
+    expect(isUnknownSendOutcome({ code: 'ECONNECTION', command: 'CONN', message: 'Connection closed unexpectedly' })).toBe(true)
+    expect(isUnknownSendOutcome({ code: 'ESOCKET', command: 'CONN', syscall: 'read', message: 'read ECONNRESET' })).toBe(true)
+    expect(isUnknownSendOutcome({ code: 'ETIMEDOUT', command: 'CONN', message: 'Timeout' })).toBe(true)
+    expect(isUnknownSendOutcome({ code: 'EMESSAGE', command: 'DATA', message: 'Message failed' })).toBe(true)
+  })
+
   it('treats a timeout or a closed socket as UNKNOWN', () => {
     expect(isUnknownSendOutcome({ code: 'ETIMEDOUT', message: 'Timeout' })).toBe(true)
     expect(isUnknownSendOutcome({ code: 'ECONNRESET', message: 'socket hang up' })).toBe(true)

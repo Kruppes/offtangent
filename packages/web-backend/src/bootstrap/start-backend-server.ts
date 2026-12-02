@@ -3,6 +3,7 @@ import { closeSharedMcpManager } from '@axiom/core'
 import { startHttpBoundary } from './http-boundary.js'
 import { createRuntimeComposition } from './runtime-composition.js'
 import { BOOT_STALL_AFTER_LISTEN_MS, startBootStallMonitor } from './boot-stall-monitor.js'
+import { startEventLoopWatchdog } from './event-loop-watchdog.js'
 
 export interface StartBackendServerOptions {
   port?: number
@@ -50,6 +51,7 @@ export async function startBackendServer(options: StartBackendServerOptions = {}
   runtimeComposition.startDeferredServices()
   bootStalls.markListening()
   setTimeout(() => bootStalls.finish(), BOOT_STALL_AFTER_LISTEN_MS).unref?.()
+  const eventLoopWatchdog = process.env.EVENT_LOOP_WATCHDOG === '0' ? null : startEventLoopWatchdog()
 
   let stopPromise: Promise<void> | null = null
   const stop = (): Promise<void> => {
@@ -57,6 +59,7 @@ export async function startBackendServer(options: StartBackendServerOptions = {}
 
     stopPromise = (async () => {
       bootStalls.finish()
+      await eventLoopWatchdog?.stop().catch(() => {})
       await runtimeComposition.stopBackgroundServices()
       // MCP: close sessions and stop stdio server children. Bounded, so a
       // hanging server cannot delay the shutdown past the signal deadline.

@@ -29,6 +29,33 @@ const activeId = computed(() => (typeof route.params.id === 'string' ? route.par
 const panes = computed(() => visiblePanes(shell.tier.value, activeId.value !== null))
 const mode = computed(() => listMode(shell.tier.value, activeId.value !== null))
 const compactList = computed(() => mode.value === 'side')
+/*
+ * Strand focus: with a strand open the list no longer takes a permanent
+ * column. It is a drawer over the conversation, opened from the strand head
+ * (or J/K and /), closed with Esc, a click beside it or by opening a strand.
+ */
+const listDrawer = shell.listDrawer
+const listVisible = computed(() => panes.value.list && (!compactList.value || listDrawer.value))
+watch([activeId, () => shell.tier.value], ([id, tier]) => {
+  shell.strandFocus.value = id !== null && tier !== 'one'
+  listDrawer.value = false
+}, { immediate: true })
+onBeforeUnmount(() => { shell.strandFocus.value = false; listDrawer.value = false })
+function closeDrawer() {
+  const hadFocus = !!listEl.value?.contains(document.activeElement)
+  listDrawer.value = false
+  if (hadFocus) document.querySelector<HTMLElement>('[data-testid="strand-list-toggle"]')?.focus()
+}
+onShortcut('dismiss', () => {
+  if (!compactList.value || !listDrawer.value) return false
+  closeDrawer()
+})
+/** Opens the drawer for a keyboard step or search; the list renders a frame later. */
+function revealList(): boolean {
+  if (!compactList.value || listDrawer.value) return false
+  listDrawer.value = true
+  return true
+}
 const listEl = ref<HTMLElement | null>(null)
 const liveTasks = computed(() => Object.fromEntries(Object.entries(strandTasks.value).map(([id, state]) => [id, countLive(state)])))
 const overviewLink = computed(() => ({ path: '/strands', query: overviewQueryOf(route.query) }))
@@ -40,6 +67,7 @@ function rowLinks(): HTMLElement[] {
   return listEl.value ? [...listEl.value.querySelectorAll<HTMLElement>('[data-testid="strand-row-link"], [data-testid="strand-row"] > a')] : []
 }
 function step(direction: 1 | -1) {
+  if (revealList()) { requestAnimationFrame(() => step(direction)); return }
   const links = rowLinks()
   if (!panes.value.list || !links.length) return false
   const current = links.indexOf(document.activeElement as HTMLElement)
@@ -51,6 +79,7 @@ function step(direction: 1 | -1) {
 onShortcut('list.next', () => step(1))
 onShortcut('list.previous', () => step(-1))
 onShortcut('search.focus', () => {
+  if (revealList()) { requestAnimationFrame(() => { const el = listEl.value?.querySelector<HTMLInputElement>('input[type="search"]'); el?.focus(); el?.select() }); return }
   const input = listEl.value?.querySelector<HTMLInputElement>('input[type="search"]')
   if (!panes.value.list || !input) return false
   input.focus()
@@ -82,21 +111,28 @@ watch(activeId, (id, previous) => {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 min-w-0 overflow-hidden" data-testid="strand-workspace" :data-tier="shell.tier.value" :data-list-mode="mode">
+  <div class="relative flex h-full min-h-0 min-w-0 overflow-hidden" data-testid="strand-workspace" :data-tier="shell.tier.value" :data-list-mode="mode">
+    <!-- Strand open: the list is a drawer over the conversation, not a column. -->
+    <div v-if="compactList && listDrawer" class="absolute inset-0 z-30 bg-scrim" data-testid="strand-list-scrim" aria-hidden="true" @click="closeDrawer" />
     <section
-      v-show="panes.list"
+      v-show="listVisible"
+      id="strand-list-drawer"
       ref="listEl"
       data-testid="strand-list-column"
       class="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto"
-      :class="compactList ? 'shrink-0 border-r border-border' : 'flex-1'"
-      :style="compactList ? { width: `${LIST_WIDTH}px` } : undefined"
+      :class="compactList ? 'absolute inset-y-0 left-0 z-40 border-r border-border bg-background shadow-overlay' : 'flex-1'"
+      :style="compactList ? { width: `min(${LIST_WIDTH}px, 100%)` } : undefined"
+      :data-drawer="compactList ? 'true' : undefined"
     >
       <!-- No own label: the list inside is the "Strands" region; two equal labels would be two indistinguishable landmarks. -->
       <div v-if="compactList" class="flex min-h-11 items-center gap-1 px-1 pt-2">
         <NuxtLink :to="overviewLink" data-testid="strand-overview-link" class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :aria-label="$t('strandsW4d.backToOverview')" :title="$t('strandsW4d.backToOverview')">
           <AppIcon name="arrowLeft" />
         </NuxtLink>
-        <h1 class="text-lg font-semibold">{{ $t('strandsW3.title') }}</h1>
+        <h1 class="min-w-0 flex-1 text-lg font-semibold">{{ $t('strandsW3.title') }}</h1>
+        <button type="button" data-testid="strand-list-close" class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :aria-label="$t('strandView.closeList')" :title="$t('strandView.closeList')" @click="closeDrawer">
+          <AppIcon name="close" />
+        </button>
       </div>
       <div v-else class="px-3 pt-3 md:px-6 md:pt-6">
         <h1 class="mx-auto w-full max-w-4xl text-xl font-semibold" data-testid="strand-overview-title">{{ $t('strandsW3.title') }}</h1>

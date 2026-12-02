@@ -55,7 +55,7 @@ afterAll(async () => {
 })
 
 beforeEach(() => {
-  db.exec('DELETE FROM chat_messages; DELETE FROM sessions;')
+  db.exec('DELETE FROM chat_messages; DELETE FROM strand_tags; DELETE FROM tags; DELETE FROM sessions;')
 })
 
 function strand(title: string, userId = '1', activity?: string): Thread {
@@ -75,18 +75,18 @@ async function list(query: string, bearer = token): Promise<{ status: number; st
 }
 
 describe('strand search query helpers', () => {
-  it('escapes LIKE wildcards and the escape character', () => {
+  it('escapes LIKE wildcards and the escape character', async () => {
     expect(escapeLike('100%_a\\b')).toBe('100\\%\\_a\\\\b')
   })
 
-  it('builds quoted prefix terms and drops FTS syntax', () => {
+  it('builds quoted prefix terms and drops FTS syntax', async () => {
     expect(toFtsPrefixQuery('roof repair')).toBe('"roof"* "repair"*')
     expect(toFtsPrefixQuery('a" OR NEAR(x*')).toBe('"a"* "OR"* "NEAR"* "x"*')
     expect(toFtsPrefixQuery('%%__')).toBe('"__"*')
     expect(toFtsPrefixQuery('%% -- ')).toBeNull()
   })
 
-  it('validates q: blank is no search, 2..200 characters, single string only', () => {
+  it('validates q: blank is no search, 2..200 characters, single string only', async () => {
     expect(parseSearchQuery(undefined)).toEqual({ ok: true, value: undefined })
     expect(parseSearchQuery('   ')).toEqual({ ok: true, value: undefined })
     expect(parseSearchQuery(' ab ')).toEqual({ ok: true, value: 'ab' })
@@ -96,11 +96,11 @@ describe('strand search query helpers', () => {
     expect(parseSearchQuery(['ab', 'cd'])).toMatchObject({ ok: false, code: 'invalid_q' })
   })
 
-  it('returns message hits with a plain excerpt before title-only hits', () => {
+  it('returns message hits with a plain excerpt before title-only hits', async () => {
     const byTitle = strand('Garden lamp plan')
     const byMessage = strand('Unrelated title')
     message(byMessage.id, 'We should replace the lamp in the hallway before winter.')
-    const hits = searchStrands(db, 1, 'lamp', { includeArchived: false })
+    const hits = await searchStrands(db, 1, 'lamp', { includeArchived: false })
     expect(hits.ids).toEqual([byMessage.id, byTitle.id])
     expect(hits.snippets.get(byMessage.id)).toContain('lamp')
     expect(hits.snippets.has(byTitle.id)).toBe(false)
@@ -108,7 +108,7 @@ describe('strand search query helpers', () => {
 })
 
 describe('strand search without a usable FTS index (LIKE fallback)', () => {
-  it('searches message content with an escaped, parameterised LIKE and builds an excerpt', () => {
+  it('searches message content with an escaped, parameterised LIKE and builds an excerpt', async () => {
     const plain = initDatabase(':memory:')
     try {
       plain.exec(`
@@ -132,41 +132,41 @@ describe('strand search without a usable FTS index (LIKE fallback)', () => {
       say(archived.id, 'old lamp receipt')
       plain.prepare('UPDATE sessions SET archived = 1 WHERE id = ?').run(archived.id)
 
-      const hits = searchStrands(plain, 1, 'lamp', { includeArchived: false })
+      const hits = await searchStrands(plain, 1, 'lamp', { includeArchived: false })
       expect(hits.ids).toEqual([lamp.id])
       expect(hits.snippets.get(lamp.id)).toBe('We should replace the LAMP in the hallway before winter.')
-      expect(searchStrands(plain, 1, 'lamp', { includeArchived: true }).ids.sort()).toEqual([lamp.id, archived.id].sort())
+      expect((await searchStrands(plain, 1, 'lamp', { includeArchived: true })).ids.sort()).toEqual([lamp.id, archived.id].sort())
       // `%` is literal: "100%" must not match "1000".
-      expect(searchStrands(plain, 1, '100%', { includeArchived: false }).ids).toEqual([percent.id])
-      expect(searchStrands(plain, 1, "x' OR '1'='1", { includeArchived: false }).ids).toEqual([])
+      expect((await searchStrands(plain, 1, '100%', { includeArchived: false })).ids).toEqual([percent.id])
+      expect((await searchStrands(plain, 1, "x' OR '1'='1", { includeArchived: false })).ids).toEqual([])
     } finally {
       plain.close()
     }
   })
 
-  it('caps an oversized query itself instead of trusting the route (review m6)', () => {
+  it('caps an oversized query itself instead of trusting the route (review m6)', async () => {
     const hit = strand('Plain title')
     message(hit.id, `lamp ${'x'.repeat(300)}`)
     const huge = `lamp ${'x'.repeat(100000)}`
     const started = Date.now()
-    const hits = searchStrands(db, 1, huge, { includeArchived: false })
+    const hits = await searchStrands(db, 1, huge, { includeArchived: false })
     expect(Date.now() - started).toBeLessThan(2000)
     // Same answer as the query cut to STRAND_SEARCH_MAX_LENGTH.
-    expect(hits.ids).toEqual(searchStrands(db, 1, huge.slice(0, 200), { includeArchived: false }).ids)
+    expect(hits.ids).toEqual((await searchStrands(db, 1, huge.slice(0, 200), { includeArchived: false })).ids)
     expect(hits.ids).toEqual([hit.id])
-    expect(searchStrands(db, 1, ' '.repeat(100000), { includeArchived: false })).toEqual({ ids: [], snippets: new Map() })
+    expect(await searchStrands(db, 1, ' '.repeat(100000), { includeArchived: false })).toEqual({ ids: [], snippets: new Map(), titleIds: [], metaIds: [] })
   })
 
-  it('searches message content literally when the query has no word characters', () => {
+  it('searches message content literally when the query has no word characters', async () => {
     const percent = strand('Plain title')
     message(percent.id, 'Battery at 5%% right now')
     strand('Another title')
-    const hits = searchStrands(db, 1, '%%', { includeArchived: false })
+    const hits = await searchStrands(db, 1, '%%', { includeArchived: false })
     expect(hits.ids).toEqual([percent.id])
     expect(hits.snippets.get(percent.id)).toContain('5%%')
   })
 
-  it('cuts a long fallback excerpt around the match', () => {
+  it('cuts a long fallback excerpt around the match', async () => {
     const text = `${'a'.repeat(100)} needle ${'b'.repeat(100)}`
     const excerpt = excerptAround(text, 'NEEDLE')
     expect(excerpt.startsWith('…')).toBe(true)
@@ -186,10 +186,10 @@ describe('GET /api/strands?q=', () => {
 
     const res = await list('q=budget')
     expect(res.status).toBe(200)
-    // List order is kept: latest activity first.
-    expect(res.strands.map(s => s.id)).toEqual([messageHit.id, titleHit.id])
-    expect(res.strands[0]!.matchSnippet).toContain('budget')
-    expect(res.strands[1]!.matchSnippet).toBeUndefined()
+    // Title hits rank before message hits, even with older activity.
+    expect(res.strands.map(s => s.id)).toEqual([titleHit.id, messageHit.id])
+    expect(res.strands[0]!.matchSnippet).toBeUndefined()
+    expect(res.strands[1]!.matchSnippet).toContain('budget')
   })
 
   it('finds a German compound by its beginning (Hausordnung finds Hausordnungen, also with umlauts)', async () => {
@@ -255,6 +255,64 @@ describe('GET /api/strands?q=', () => {
     expect((await list('q=meadow&unread=1')).status).toBe(200)
   })
 
+  it('ranks title hits, then tag/preview hits, then content hits before LIMIT/OFFSET, with stable pages', async () => {
+    // 130 strands that only mention the word in an older message, all with a
+    // newer activity than the one title hit at the very end of the inbox.
+    const contentIds: string[] = []
+    const stamp = (i: number) => `2026-10-${String(1 + Math.floor(i / 24)).padStart(2, '0')} ${String(i % 24).padStart(2, '0')}:00:00`
+    for (let i = 0; i < 130; i++) {
+      const s = strand(`Topic ${i}`, '1', stamp(i + 20))
+      message(s.id, 'We set up the mac mini for the build.')
+      message(s.id, 'Done, next step tomorrow.', 'assistant')
+      contentIds.unshift(s.id)
+    }
+    // Same activity for two content hits: the id tiebreaker keeps pages apart.
+    db.prepare('UPDATE sessions SET last_activity = ? WHERE id IN (?, ?)').run(stamp(80), contentIds[10], contentIds[11])
+    const pinnedContent = contentIds[60]!
+    sessionManager.updateThread('1', pinnedContent, { pinned: true })
+    const preview = strand('Shopping list', '1', stamp(5))
+    message(preview.id, 'Buy a new mac charger.')
+    const tagged = strand('Hardware', '1', stamp(4))
+    message(tagged.id, 'The mac keyboard is broken.')
+    message(tagged.id, 'Ordered a replacement.', 'assistant')
+    db.prepare('INSERT INTO tags (id, user_id, name) VALUES (?, ?, ?)').run('tag-macos', '1', 'macos')
+    db.prepare('INSERT INTO strand_tags (strand_id, tag_id) VALUES (?, ?)').run(tagged.id, 'tag-macos')
+    const titleHit = strand('Mac Studio setup', '1', '2026-01-01 08:00:00')
+    message(titleHit.id, 'Unrelated content.')
+    strand('No hit at all', '1', '2026-12-01 08:00:00')
+
+    const first = await list('q=mac&limit=100&offset=0')
+    expect(first.status).toBe(200)
+    expect(first.strands).toHaveLength(100)
+    expect(first.strands[0]!.id).toBe(titleHit.id)
+    // Tag and preview hits share one class, latest activity first.
+    expect(first.strands.slice(1, 3).map(s => s.id)).toEqual([preview.id, tagged.id])
+    // Inside the content class the inbox order holds: pinned, then activity.
+    expect(first.strands[3]!.id).toBe(pinnedContent)
+
+    const second = await list('q=mac&limit=100&offset=100')
+    const third = await list('q=mac&limit=100&offset=200')
+    expect(third.strands).toEqual([])
+    const all = [...first.strands, ...second.strands].map(s => s.id)
+    expect(all).toHaveLength(133)
+    expect(new Set(all).size).toBe(133)
+    expect(all.slice(3)).toEqual([pinnedContent, ...contentIds.filter(id => id !== pinnedContent)].sort((a, b) => {
+      const row = (id: string) => db.prepare('SELECT last_activity, started_at FROM sessions WHERE id = ?').get(id) as { last_activity: string; started_at: string }
+      if (a === pinnedContent) return -1
+      if (b === pinnedContent) return 1
+      const ra = row(a)
+      const rb = row(b)
+      return rb.last_activity.localeCompare(ra.last_activity) || rb.started_at.localeCompare(ra.started_at) || (a < b ? -1 : a > b ? 1 : 0)
+    }))
+    // Small pages walk the same order without gaps or duplicates.
+    const paged: string[] = []
+    for (let offset = 0; offset < 140; offset += 7) paged.push(...(await list(`q=mac&limit=7&offset=${offset}`)).strands.map(s => s.id))
+    expect(paged).toEqual(all)
+    // Without q nothing changes: pinned first, then the newest activity.
+    const plain = await list('limit=3')
+    expect(plain.strands.map(s => s.id)).toEqual([pinnedContent, db.prepare("SELECT id FROM sessions WHERE title = 'No hit at all'").pluck().get(), contentIds.find(id => id !== pinnedContent)])
+  })
+
   it('rejects a too short, too long or repeated q with 400 invalid_q', async () => {
     expect((await list('q=a')).body).toMatchObject({ code: 'invalid_q' })
     expect((await list(`q=${'x'.repeat(201)}`)).status).toBe(400)
@@ -265,5 +323,79 @@ describe('GET /api/strands?q=', () => {
   it('requires authentication', async () => {
     const res = await fetch(`${baseUrl}/api/strands?q=test`)
     expect(res.status).toBe(401)
+  })
+})
+
+describe('independent review', () => {
+  it('review: 16382 title hits remain pageable without exceeding the parameter limit', async () => {
+    const seed = strand('Needle title')
+    db.prepare(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 16381)
+      INSERT INTO sessions(id, user_id, source, type, started_at, session_user, agent_id, title)
+      SELECT 'bulk-' || n.x, s.user_id, s.source, s.type, s.started_at, s.session_user, s.agent_id, s.title
+      FROM n CROSS JOIN sessions s WHERE s.id = ?`).run(seed.id)
+    const result = await list('q=needle&limit=100')
+    expect(result.status).toBe(200)
+    expect(result.strands).toHaveLength(100)
+  })
+  it('review: a matching tag alone must not add new hits', async () => {
+    const onlyTag = strand('No relevant title')
+    message(onlyTag.id, 'unrelated text')
+    db.prepare('INSERT INTO tags(id, user_id, name) VALUES (?, ?, ?)').run('tag-only', '1', 'needle')
+    db.prepare('INSERT INTO strand_tags(strand_id, tag_id) VALUES (?, ?)').run(onlyTag.id, 'tag-only')
+    expect((await list('q=needle')).strands).toEqual([])
+  })
+  it('review: equal content-only hits still get the advertised id tiebreaker', async () => {
+    const seed = strand('Unrelated topic', '1', '2026-01-01')
+    const create = db.prepare(`INSERT INTO sessions(id, user_id, source, type, started_at, last_activity, session_user, agent_id, title)
+      SELECT ?, user_id, source, type, started_at, last_activity, session_user, agent_id, title FROM sessions WHERE id = ?`)
+    // Deliberately insert z before a; both have identical timestamps.
+    create.run('zz-last', seed.id); create.run('aa-first', seed.id)
+    for (const id of ['zz-last', 'aa-first']) { message(id, 'needle in an old message'); message(id, 'other preview', 'assistant') }
+    const hits = await searchStrands(db, 1, 'needle', { includeArchived: false })
+    expect(hits.titleIds).toEqual([]); expect(hits.metaIds).toEqual([])
+    expect((await list('q=needle&limit=1&offset=0')).strands.map(s => s.id)).toEqual(['aa-first'])
+    expect((await list('q=needle&limit=1&offset=1')).strands.map(s => s.id)).toEqual(['zz-last'])
+  })
+  it('review: now filter preserves search class order', async () => {
+    const content = strand('Content topic'); message(content.id, 'needle old content'); message(content.id, 'unrelated preview', 'assistant')
+    const title = strand('Needle title')
+    db.prepare('INSERT INTO now_set(user_id, strand_id, rank) VALUES (?, ?, ?)').run('1', content.id, 1)
+    db.prepare('INSERT INTO now_set(user_id, strand_id, rank) VALUES (?, ?, ?)').run('1', title.id, 2)
+    const result = await list('q=needle&now=1')
+    expect(result.status).toBe(200)
+    expect(result.strands.map(s => s.id)).toEqual([title.id, content.id])
+  })
+
+  it('review: project, persona, archive, user and pinned constraints survive ranking', async () => {
+    db.prepare('INSERT INTO projects(id, user_id, name) VALUES (?, ?, ?)').run('p1', '1', 'One')
+    db.prepare('INSERT INTO projects(id, user_id, name) VALUES (?, ?, ?)').run('p2', '1', 'Two')
+    const a = strand('Needle old pinned', '1', '2026-01-01'); const b = strand('Needle new', '1', '2026-10-01')
+    const otherProject = strand('Needle other project'); const otherPersona = strand('Needle other persona')
+    const archived = strand('Needle archived'); const foreign = strand('Needle foreign', '2')
+    db.prepare("UPDATE sessions SET project_id = 'p1', agent_id = 'main' WHERE id IN (?, ?, ?, ?)").run(a.id, b.id, otherPersona.id, archived.id)
+    db.prepare("UPDATE sessions SET project_id = 'p2', agent_id = 'main' WHERE id = ?").run(otherProject.id)
+    db.prepare("UPDATE sessions SET agent_id = 'reviewer' WHERE id = ?").run(otherPersona.id)
+    sessionManager.updateThread('1', a.id, { pinned: true })
+    sessionManager.updateThread('1', archived.id, { archived: true })
+    const result = await list('q=needle&project_id=p1&agent_id=main')
+    expect(result.status).toBe(200); expect(result.strands.map(s => s.id)).toEqual([a.id, b.id])
+    expect((await list('q=needle&project_id=p1&agent_id=main&include_archived=1')).strands.map(s => s.id)).toContain(archived.id)
+    expect((await list('q=needle', otherToken)).strands.map(s => s.id)).toEqual([foreign.id])
+  })
+
+  it('pages through 40000 title hits (beyond the SQLite variable limit) without gaps', async () => {
+    const seed = strand('Needle title')
+    db.prepare(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 39999)
+      INSERT INTO sessions(id, user_id, source, type, started_at, session_user, agent_id, title)
+      SELECT 'bulk-' || printf('%05d', n.x), s.user_id, s.source, s.type, s.started_at, s.session_user, s.agent_id, s.title
+      FROM n CROSS JOIN sessions s WHERE s.id = ?`).run(seed.id)
+    const first = await list('q=needle&limit=100')
+    expect(first.status).toBe(200)
+    expect(first.strands).toHaveLength(100)
+    const last = await list('q=needle&limit=100&offset=39950')
+    expect(last.status).toBe(200)
+    expect(last.strands).toHaveLength(50)
+    // Equal timestamps: the id tiebreaker makes the last page deterministic.
+    expect(last.strands.at(-1)!.id).toBe([seed.id, 'bulk-39999'].sort().at(-1))
   })
 })

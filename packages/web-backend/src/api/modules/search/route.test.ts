@@ -205,20 +205,20 @@ describe('GET /api/search', () => {
 })
 
 describe('search internals', () => {
-  it('parses marked snippets and drops stray markers', () => {
+  it('parses marked snippets and drops stray markers', async () => {
     expect(parseMarkedSnippet('a \uE000hit\uE001 b')).toEqual({ snippet: 'a hit b', highlights: [[2, 5]] })
     expect(parseMarkedSnippet('x\uE001y\uE000')).toEqual({ snippet: 'xy', highlights: [] })
   })
 
-  it('falls back to an escaped LIKE search without the FTS index', () => {
+  it('falls back to an escaped LIKE search without the FTS index', async () => {
     const s = strand('Fallback')
     message(s, 'rate is 100% sure')
     message(s, 'rate is 100 sure')
-    const res = searchMessages(db, 1, '100%', { limit: 10, includeArchived: false })
+    const res = await searchMessages(db, 1, '100%', { limit: 10, includeArchived: false })
     // "100%" has word characters, so FTS answers ("100" prefix) — both rows.
     expect(res.hits).toHaveLength(2)
     // Only symbols: the LIKE path, with % matched literally.
-    const like = searchMessages(db, 1, '%%', { limit: 10, includeArchived: false })
+    const like = await searchMessages(db, 1, '%%', { limit: 10, includeArchived: false })
     expect(like.hits).toEqual([])
   })
 })

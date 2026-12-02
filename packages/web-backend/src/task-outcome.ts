@@ -31,9 +31,11 @@
  * ring: `PushDoorbell` addresses a strand the app opens, and a feed item has
  * none. That keeps "one event, at most one ring" true in both directions.
  */
+import { randomUUID } from 'node:crypto'
 import {
   sessionOwner,
   insertFeedItem,
+  insertFeedItemDeduped,
   markTaskNoticesDelivered,
   buildTaskFeedItem,
   deliverTaskNotification,
@@ -71,6 +73,8 @@ export interface TaskOutcomeDeps {
     userId: number
     agentId: string
     strandId: string
+    /** Idempotency key for the persisted injection row (goal outbox id). */
+    deliveryKey?: string
   }) => void
   /** Steer a live parent (or resume a paused one). False means fall back to its origin strand. */
   deliverToParent?: (input: {
@@ -96,6 +100,13 @@ export interface TaskOutcomeInput {
   userId: number
   agentId: string
   durationMinutes: number
+  /**
+   * Goal mode (§10, review M4): stable outbox id of this delivery. When set,
+   * the strand injection row and the feed row carry it as their idempotency
+   * key, and a replay whose key is already recorded is dropped — a crash
+   * between delivery and the outbox `delivered` mark yields no second message.
+   */
+  deliveryKey?: string
 }
 
 export interface TaskOutcomeResult {
@@ -104,11 +115,28 @@ export interface TaskOutcomeResult {
   strandId: string | null
   /** The feed item written on a strand or feed delivery path. */
   feedItemId: string | null
+  /** Goal outbox replay whose delivery was already recorded: nothing was sent. */
+  duplicate?: boolean
 }
 
 export async function routeTaskOutcome(deps: TaskOutcomeDeps, input: TaskOutcomeInput): Promise<TaskOutcomeResult> {
   const { task, userId, durationMinutes } = input
   const logger = deps.logger ?? console
+  if (input.deliveryKey) {
+    if (goalDeliveryRecorded(deps.db, userId, input.deliveryKey)) {
+      // Replay of a goal outbox entry that already reached its channel.
+      return { target: 'feed', strandId: null, feedItemId: null, duplicate: true }
+    }
+    // Review R6: the strand injection was persisted, but its feed row was not
+    // (feed INSERT failed, the delivery rejected, the outbox retried). Repair
+    // only the feed row; the injection sweeper owns the injection.
+    const injected = deps.db.prepare('SELECT session_id, agent_id FROM task_injections WHERE id = ?').get(input.deliveryKey) as { session_id: string; agent_id: string } | undefined
+    if (injected) {
+      const item = publishTaskOutcome(deps, task, userId, injected.session_id, injected.agent_id, input.deliveryKey)
+      if (!item) throw new Error(`goal delivery ${input.deliveryKey}: feed row not persisted`)
+      return { target: 'strand', strandId: injected.session_id, feedItemId: item.id }
+    }
+  }
   // A child created inside a task records its caller as trigger_source_id, even
   // when its session has no parent_session_id. Deliver to the caller first;
   // only after it has stopped do we follow that task edge back to a strand.
@@ -124,6 +152,23 @@ export async function routeTaskOutcome(deps: TaskOutcomeDeps, input: TaskOutcome
       logger.error(`[task-outcome] Failed to deliver task ${task.id} to parent ${parent.id}:`, err)
     }
     if (delivered) {
+      // Goal outbox (review M4/R4): receipt, so a replay is not handed to the
+      // same parent a second time. Steer AND resume hand the text to the
+      // parent's in-memory run (resumeTask keeps the same agent; the message
+      // is no persisted injection), which dies with this process: the
+      // receipt counts only for this process instance, and a replay after a
+      // restart is delivered again (at least once, never silently lost).
+      // Deliberately accepted deviation A2 (operator decision 20.11.2026, S13): after a
+      // crash the parent may receive the result twice, never zero times.
+      if (input.deliveryKey) {
+        try {
+          deps.db.prepare(`INSERT INTO goal_delivery_receipts (delivery_key, channel, boot_id, delivered_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(delivery_key) DO UPDATE SET channel = excluded.channel, boot_id = excluded.boot_id, delivered_at = excluded.delivered_at`)
+            .run(input.deliveryKey, parent.status === 'paused' ? 'parent_resume' : 'parent_steer', GOAL_DELIVERY_BOOT_ID, new Date().toISOString())
+        } catch (err) {
+          logger.warn(`[task-outcome] Failed to record goal delivery receipt for ${task.id}:`, err)
+        }
+      }
       // The caller handles the result; don't also post it as an independent
       // completion in the strand/feed. Its own eventual result remains visible.
       markTaskNoticesDelivered(deps.db, [task.id])
@@ -150,6 +195,7 @@ export async function routeTaskOutcome(deps: TaskOutcomeDeps, input: TaskOutcome
       userId,
       agentId,
       strandId: strandOrigin,
+      deliveryKey: input.deliveryKey,
     })
 
     deliverTaskNotification({
@@ -168,15 +214,26 @@ export async function routeTaskOutcome(deps: TaskOutcomeDeps, input: TaskOutcome
       logger.error(`[task-outcome] Failed to deliver task ${task.id} into strand ${sessionId}:`, err)
     })
 
-    const item = publishTaskOutcome(deps, task, userId, sessionId, agentId)
+    const item = publishTaskOutcome(deps, task, userId, sessionId, agentId, input.deliveryKey)
+    // Review R6: a keyed goal delivery whose feed row did not persist is not
+    // done; the rejection keeps the outbox entry pending for a replay.
+    if (!item && input.deliveryKey) throw new Error(`goal delivery ${input.deliveryKey}: feed row not persisted`)
     return { target: 'strand', strandId: sessionId, feedItemId: item?.id ?? null }
   }
 
   // Feed only. Persist under the task's own session explicitly — never the
   // lineage, so a background task that somehow carries a parent session can
   // still not write into a strand.
-  const item = publishTaskOutcome(deps, task, userId, null, agentId)
+  const item = publishTaskOutcome(deps, task, userId, null, agentId, input.deliveryKey)
+  // Review R6: fail closed for a keyed goal delivery — no push for a result
+  // that is not stored, and the outbox retries it.
+  if (!item && input.deliveryKey) throw new Error(`goal delivery ${input.deliveryKey}: feed row not persisted`)
 
+  // Deliberately accepted deviation A1 (operator decision 20.11.2026, S13): Telegram
+  // push and WS event carry no idempotency key and ride on this call; an
+  // outbox replay skips them once the feed row exists. A crash exactly at
+  // completion can therefore lose the push (result stays in strand/feed),
+  // never send it twice.
   deliverTaskNotification({
     db: deps.db,
     userId,
@@ -197,12 +254,15 @@ export async function routeTaskOutcome(deps: TaskOutcomeDeps, input: TaskOutcome
 
 /** Persist the receipt with its feed row, then broadcast only committed data.
  * Failed persistence leaves the result unmarked and preserved in tasks. */
-function publishTaskOutcome(deps: TaskOutcomeDeps, task: Task, userId: number, strandId: string | null, agentId: string) {
+function publishTaskOutcome(deps: TaskOutcomeDeps, task: Task, userId: number, strandId: string | null, agentId: string, deliveryKey?: string) {
   const logger = deps.logger ?? console
   let item
   try {
     item = deps.db.transaction(() => {
-      const stored = insertFeedItem(deps.db, buildTaskFeedItem(task, { userId: String(userId), strandId, agentId }))
+      const feedInput = buildTaskFeedItem(task, { userId: String(userId), strandId, agentId })
+      const stored = deliveryKey
+        ? insertFeedItemDeduped(deps.db, { ...feedInput, dedupeKey: deliveryKey }).item
+        : insertFeedItem(deps.db, feedInput)
       markTaskNoticesDelivered(deps.db, [task.id])
       return stored
     })()
@@ -277,4 +337,26 @@ function broadcastTaskEvent(deps: TaskOutcomeDeps, event: TaskNotificationEvent)
     taskTokensUsed: event.taskTokensUsed,
     taskTriggerType: event.taskTriggerType,
   })
+}
+
+/** Process instance id for `parent_steer` receipts (see routeTaskOutcome). */
+export const GOAL_DELIVERY_BOOT_ID = randomUUID()
+
+/**
+ * Goal mode (review M4): true when a goal outbox entry with this key already
+ * left a durable trace at its channel — the feed row (its dedupe key; on the
+ * strand path written after the injection row whose id is the key) or the
+ * receipt of a steer/resume into a live parent task of THIS process. Telegram/WebSocket pushes ride on the same call and
+ * are therefore skipped together with it (at most once, see RESULT.md).
+ */
+export function goalDeliveryRecorded(db: Database, userId: number, key: string): boolean {
+  // Review R6: an injection row alone is not a finished strand delivery — its
+  // feed row (written right after) completes it; routeTaskOutcome repairs a
+  // missing one. The feed row (dedupe key) below is the completion mark.
+  const receipt = db.prepare(
+    'SELECT 1 FROM goal_delivery_receipts WHERE delivery_key = ? AND boot_id = ?',
+  ).get(key, GOAL_DELIVERY_BOOT_ID)
+  if (receipt) return true
+  const feed = db.prepare('SELECT 1 FROM feed_items WHERE user_id = ? AND dedupe_key = ?').get(String(userId), key)
+  return !!feed
 }

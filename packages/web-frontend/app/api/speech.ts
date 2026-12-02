@@ -82,12 +82,15 @@ export function readVoiceNote(value: unknown): VoiceNoteRef | null {
 /**
  * URL of a stored upload for an element that cannot send a header (`<audio>`,
  * `<video>`, `<img>`): the token travels as a query parameter, exactly like
- * the existing attachment links.
+ * the existing attachment links. Pass `token = null` for a path that already
+ * carries its own signed link token (held mail attachments): the access JWT
+ * must never travel in such a URL.
  */
 export function uploadSrc(apiBase: string, urlPath: string, token: string | null, download = false): string {
   const params = new URLSearchParams()
   if (download) params.set('download', '1')
   if (token) params.set('token', token)
   const query = params.toString()
-  return `${apiBase}${urlPath}${query ? `?${query}` : ''}`
+  if (!query) return `${apiBase}${urlPath}`
+  return `${apiBase}${urlPath}${urlPath.includes('?') ? '&' : '?'}${query}`
 }

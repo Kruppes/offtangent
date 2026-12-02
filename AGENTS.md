@@ -14,6 +14,10 @@
 - When changing module structure or refactoring boundaries, align with this document and run:
   - `npm run baseline:parity`
 
+## No private names or infrastructure in the repository
+
+Code, comments, tests, docs and commit messages carry no personal names, home-network addresses, host names or names of internal infrastructure (containers, machines, personas of the running instance). The role is called "operator" ("the operator") in code and prose. Tests use neutral values: RFC 5737 addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) for remote hosts, `example.com`/`example.org` domains, generic names such as `writer` or `helper`; a test that must exercise a private range uses a generic address from that range and needs a path allowance in the publish blocklist. Instance-specific values that are read at runtime stay in configuration or environment, not in source.
+
 ## Code Comments
 
 Prefer self-documenting code. Keep inline comments rare.
@@ -64,6 +68,7 @@ Current contributor docs:
 - `agent_docs/architecture-conventions.md` — package boundaries, backend/frontend layering, verification commands
 - `agent_docs/session-id-architecture.md` — session ID design and conventions
 - `agent_docs/skill-versioning.md` — built-in agent-skill versioning mechanism
+- `agent_docs/database-reads.md` — reader processes for searches, tool call index, event-loop watchdog
 
 When adding a new doc, ask: *Will an end user or the runtime agent ever read this?* If yes → `docs/`. If no → `agent_docs/`.
 
@@ -118,14 +123,14 @@ Follow [Semantic Versioning](https://semver.org/) (while < 1.0.0, minor = breaki
 
 ## Publishing to the public mirror
 
-The GitHub repository is a **public mirror of `main`, one commit per commit**. It starts with a single root commit `Offtangent 0.29.0`; after it every first-parent commit of `main` appears as its own commit with its original message and dates, without the instance-private paths in `PUBLISH_EXCLUDE` (default: the private CI `.forgejo .github/workflows`, the root work documents `TESTLOG.md` and `REVIEW-BRIEF.md`, two internal operations notes under `docs/reference/` that main has since deleted, and the instance-specific HA tool `integrations/home_assistant/tools/pull_turns.sh`; see the script header). Each public commit ends with a `Source-Commit: <sha>` trailer that tells the next run where to continue. Branches, side commits of merges (a merge becomes one commit listing the merged subjects) and the history before 0.29.0 never go there. The only sanctioned path is
+The GitHub repository is a **public mirror of `main`, one commit per commit**. It starts with a single root commit `Offtangent 0.29.0`; after it every first-parent commit of `main` appears as its own commit with its original message and dates, without the instance-private paths in `PUBLISH_EXCLUDE` (default: the private CI `.forgejo .github/workflows`, the root work documents `TESTLOG.md` and `REVIEW-BRIEF.md`, two internal operations notes under `docs/reference/` that main has since deleted, and the instance-specific HA tool `integrations/home_assistant/tools/pull_turns.sh`, the root work notes `FOLLOWUPS.md` and `PLAN-*.md` (listed by name) and the home-lab smoke test `packages/core/src/vision.smoke.test.ts`; see the script header). Each public commit ends with a `Source-Commit: <sha>` trailer that tells the next run where to continue. Branches, side commits of merges (a merge becomes one commit listing the merged subjects) and the history before 0.29.0 never go there. The only sanctioned path is
 
 ```
 scripts/publish-commits.sh                    # dry run: builds the commits and runs the gates
 PUBLISH_CONFIRM=yes scripts/publish-commits.sh
 ```
 
-It runs gitleaks and a blocklist kept outside the repository over every file each new commit adds or changes, checks every commit message against the blocklist, and aborts on any hit. The push is a plain fast-forward (never forced); a `chore(release): x.y.z` commit also gets the tag `vx.y.z`. Fix content on `main`, not in the publish step: a hit of the replacement map kept next to the blocklist aborts the run unless explicitly allowed. A message that must not go public is replaced by a file outside the repository (see the script header), never by rewriting `main`. Do not add a `github` remote to a working copy and never push a branch there directly; a task or agent that needs to publish asks the owner first. `scripts/publish-snapshot.sh` is the legacy snapshot path and no longer applies.
+It runs gitleaks and a blocklist kept outside the repository over every file each new commit adds or changes, checks every commit message against the blocklist, and aborts on any hit. The push is a plain fast-forward (never forced); a `chore(release): x.y.z` commit also gets the tag `vx.y.z`. Fix content on `main`, not in the publish step: a hit of the replacement map kept next to the blocklist aborts the run unless explicitly allowed. A message that must not go public is replaced by a file outside the repository (see the script header), never by rewriting `main`. Do not add a `github` remote to a working copy and never push a branch there directly; a task or agent that needs to publish asks the owner first. `scripts/publish-snapshot.sh` is the legacy snapshot path and no longer applies. If the trailer names a commit that reached `main` only through a later merge parent (a prep branch published before its merge), the script publishes that merge as one bridge commit and continues on the first-parent line; `PUBLISH_SQUASH=yes` instead publishes everything since the public tip as ONE commit (tree = the public tree of `SOURCE_REF`, message from the override file for that sha or a neutral generated one, a release tag only if `SOURCE_REF` itself is the release commit); its trailer names `SOURCE_REF`, so the next normal run continues commit by commit from there. `scripts/test-publish-commits.sh` covers the bridge and squash cases with local repositories.
 
 ### Test fixtures are synthetic
 

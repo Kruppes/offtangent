@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { inspect } from 'node:util'
-import { errorClass, formatProviderErrorDiagnostic, providerErrorDiagnostic, withRawError } from './log-safe-error.js'
+import { errorClass, errorTextClass, formatProviderErrorDiagnostic, isSafetyRefusal, isSafetyRefusalError, providerErrorDiagnostic, publicProviderError, SAFETY_REFUSAL_NOTICE, withRawError } from './log-safe-error.js'
 
 const MARKER = 'PRIVATE_SPOKEN_PHRASE_SAMPLE'
 
@@ -134,5 +134,124 @@ describe('providerErrorDiagnostic (http_400 incident 2026-11-12)', () => {
     expect(providerErrorDiagnostic('529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')).toBeNull()
     expect(providerErrorDiagnostic('fetch failed (ECONNRESET)')).toBeNull()
     expect(providerErrorDiagnostic(undefined)).toBeNull()
+  })
+})
+
+describe('safety refusal class', () => {
+  // Known refusal texts (tasks.error_message) and pi-ai's own fixed texts.
+  // A secret word is appended to each: the class and notice must never carry it.
+  const SECRET = 'PRIVATE_REFUSED_PROMPT_ECHO'
+  const REFUSALS = [
+    `Cyber safeguards flagged this message. ${SECRET}`,
+    `Cyber safeguards flagged this message. You have Defense Access, and this message was still flagged. ${SECRET}`,
+    `This request triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy. ${SECRET}`,
+    `Codex error: This content was flagged for possible cybersecurity risk. ${SECRET}`,
+    'The model refused to complete the request',
+    'Provider stopped with: sensitive',
+    'Provider stopped with: refusal',
+    'Provider finish_reason: content_filter',
+  ]
+
+  it.each(REFUSALS)('classifies %s as safety_refusal', text => {
+    expect(errorTextClass(text)).toBe('safety_refusal')
+    expect(isSafetyRefusal(text)).toBe(true)
+    expect(publicProviderError(text)).toBe(SAFETY_REFUSAL_NOTICE)
+  })
+
+  it('prefers the structural pi-ai stop reason, whatever the text says', () => {
+    for (const reason of ['refusal', 'sensitive', 'content_filter', 'incomplete.content_filter', 'SAFETY']) {
+      expect(errorTextClass(`some unrelated text ${SECRET}`, reason)).toBe('safety_refusal')
+      expect(publicProviderError(undefined, reason)).toBe(SAFETY_REFUSAL_NOTICE)
+    }
+    expect(errorTextClass('Request timed out', 'stop')).toBe('timeout')
+    expect(isSafetyRefusal('anything', 'end_turn')).toBe(false)
+  })
+
+  it('leaves the existing classes alone', () => {
+    expect(errorTextClass('429 Too Many Requests: rate limit exceeded')).toBe('rate_limited')
+    expect(errorTextClass('401 invalid_api_key')).toBe('auth')
+    expect(errorTextClass('503 Service Unavailable')).toBe('http_503')
+    expect(errorTextClass('upstream said 500: boom')).toBe('http_500')
+    expect(errorTextClass('Request timed out')).toBe('timeout')
+    expect(errorTextClass('prompt is too long: 250000 tokens > 200000 maximum')).toBe('context_overflow')
+    expect(errorTextClass('529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')).toBe('http_529')
+    expect(errorTextClass('Overloaded')).not.toBe('safety_refusal')
+    expect(errorTextClass('Provider stopped with: MAX_TOKENS')).not.toBe('safety_refusal')
+    expect(errorTextClass('Provider finish_reason: network_error')).not.toBe('safety_refusal')
+    expect(errorTextClass('something odd happened')).toBe('error')
+    expect(publicProviderError('401 invalid_api_key')).toBe('The model provider reported an error (auth).')
+  })
+
+  it('never returns a word of the provider text', () => {
+    for (const text of REFUSALS) {
+      const out = `${errorTextClass(text)} ${publicProviderError(text)}`
+      expect(out).not.toContain(SECRET)
+      for (const phrase of ['Cyber safeguards', 'Defense Access', 'violative', 'Usage Policy', 'flagged', 'cybersecurity', 'refused to complete', 'Codex error']) {
+        expect(out).not.toContain(phrase)
+      }
+    }
+  })
+})
+
+describe('safety refusal never overrides a transport class (review 2026-11-22, blocker 3)', () => {
+  const QUOTE = 'Cyber safeguards flagged this message.'
+  const DEFAULT = 'The model refused to complete the request'
+
+  it.each([
+    [`401 Unauthorized: ${QUOTE}`, 'auth'],
+    [`403 {"type":"error","error":{"type":"permission_error","message":"${QUOTE}"}}`, 'auth'],
+    [`429 Too Many Requests, see "${DEFAULT}"`, 'rate_limited'],
+    [`rate limit exceeded; last answer: ${DEFAULT}`, 'rate_limited'],
+    [`500 Internal Server Error: ${QUOTE}`, 'http_500'],
+    [`503 Service Unavailable: ${QUOTE}`, 'http_503'],
+    [`529 {"type":"error","error":{"type":"overloaded_error","message":"${QUOTE}"}}`, 'http_529'],
+    [`HTTP 502 upstream: ${QUOTE}`, 'http_502'],
+    [`Request timed out while ${DEFAULT}`, 'timeout'],
+    [`connect ECONNRESET: ${QUOTE}`, 'network'],
+    [`fetch failed: ${QUOTE}`, 'network'],
+  ])('%s keeps its class (%s)', (text, cls) => {
+    expect(isSafetyRefusal(text)).toBe(false)
+    expect(errorTextClass(text)).not.toBe('safety_refusal')
+    expect(errorTextClass(text)).toBe(cls)
+    expect(publicProviderError(text)).not.toBe(SAFETY_REFUSAL_NOTICE)
+  })
+
+  it('a structured status, timeout or network code on a thrown error wins over the text', () => {
+    for (const status of [401, 403, 429, 500, 502, 503, 529]) {
+      expect(isSafetyRefusalError(Object.assign(new Error(QUOTE), { status }))).toBe(false)
+    }
+    expect(isSafetyRefusalError(Object.assign(new Error(QUOTE), { name: 'TimeoutError' }))).toBe(false)
+    expect(isSafetyRefusalError(Object.assign(new Error(QUOTE), { code: 'ECONNRESET' }))).toBe(false)
+  })
+
+  it('a refusal delivered as an HTTP 400 body stays safety_refusal (pi-ai: SDK message "400 <body>")', () => {
+    const body = `400 {"type":"error","error":{"type":"invalid_request_error","message":"${QUOTE}"}}`
+    expect(errorTextClass(body)).toBe('safety_refusal')
+    expect(isSafetyRefusalError(Object.assign(new Error(body), { status: 400 }))).toBe(true)
+  })
+
+  it('a bare number in free refusal text is not a status', () => {
+    expect(errorTextClass(`${QUOTE} Diagnostic reference: 502.`)).toBe('safety_refusal')
+    expect(isSafetyRefusalError(new Error(`${QUOTE} Diagnostic reference: 502.`))).toBe(true)
+  })
+
+  it('the structural stop reason still wins first', () => {
+    expect(errorTextClass(`503 Service Unavailable`, 'refusal')).toBe('safety_refusal')
+  })
+})
+
+describe('SAFETY_REFUSAL_NOTICE is idempotent (review 2026-11-22)', () => {
+  it('the exact notice is recognised and maps to itself', () => {
+    expect(isSafetyRefusal(SAFETY_REFUSAL_NOTICE)).toBe(true)
+    expect(errorTextClass(SAFETY_REFUSAL_NOTICE)).toBe('safety_refusal')
+    expect(publicProviderError(SAFETY_REFUSAL_NOTICE)).toBe(SAFETY_REFUSAL_NOTICE)
+    expect(publicProviderError(publicProviderError(SAFETY_REFUSAL_NOTICE))).toBe(SAFETY_REFUSAL_NOTICE)
+  })
+
+  it('only by exact equality, never by a part of it', () => {
+    expect(isSafetyRefusal(`${SAFETY_REFUSAL_NOTICE} `)).toBe(false)
+    expect(isSafetyRefusal(`x ${SAFETY_REFUSAL_NOTICE}`)).toBe(false)
+    expect(isSafetyRefusal("The provider's safety filter declined this request (safety_refusal).")).toBe(false)
+    expect(isSafetyRefusal('(safety_refusal)')).toBe(false)
   })
 })

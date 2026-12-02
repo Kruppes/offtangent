@@ -98,7 +98,7 @@ export interface ChatRetryInfo {
   error: string
 }
 
-export type ChatTurnErrorCause = 'non_retryable' | 'retry_exhausted' | 'agent_unavailable'
+export type ChatTurnErrorCause = 'non_retryable' | 'retry_exhausted' | 'agent_unavailable' | 'refusal'
 
 /**
  * Terminal-error details of a failed turn. Mirrors the backend `TurnErrorInfo`;
@@ -605,7 +605,9 @@ export function buildTurnRetryAction(
   info: ChatTurnErrorInfo,
   content: string,
 ): ChatActionMessage | undefined {
-  if (!info.retryActionId || info.messageId === undefined) return undefined
+  // No Retry button for a safety refusal (operator decision 2026-11-22), live and after
+  // a history reload; every other cause keeps it.
+  if (!info.retryActionId || info.messageId === undefined || info.cause === 'refusal') return undefined
   return {
     messageId: info.retryActionId,
     kind: 'turn_retry',
@@ -624,7 +626,7 @@ export function turnErrorFromHistoryMetadata(metadata: unknown, messageId: numbe
   const meta = metadata as Record<string, unknown>
   if (meta.kind !== 'turn_error' || typeof meta.error !== 'string') return null
 
-  const cause = meta.cause === 'retry_exhausted' || meta.cause === 'agent_unavailable'
+  const cause = meta.cause === 'retry_exhausted' || meta.cause === 'agent_unavailable' || meta.cause === 'refusal'
     ? meta.cause
     : 'non_retryable'
 

@@ -266,10 +266,12 @@ describe('providers route module', () => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        // OpenAI has a live list since the adapter registry; Google stays a
+        // static catalog without one.
         name: 'Static Catalog Provider',
-        providerType: 'openai',
+        providerType: 'google',
         apiKey: 'sk-static-catalog',
-        enabledModels: ['gpt-4o-mini'],
+        enabledModels: ['gemini-2.5-computer-use-preview-10-2025'],
       }),
     })
     expect(staticCreate.status).toBe(201)

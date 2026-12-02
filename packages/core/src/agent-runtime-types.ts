@@ -1,4 +1,4 @@
-import type { ProviderErrorDiagnostic } from './log-safe-error.js'
+import type { LogSafeErrorClass, ProviderErrorDiagnostic } from './log-safe-error.js'
 /**
  * `recovered` = output came back (for a native first-token wait: the first
  * real token). `aborted` = the watchdog (or the end of the turn) killed it.
@@ -54,7 +54,7 @@ export interface RetryInfo {
   error: string
 }
 
-export const TURN_ERROR_CAUSES = ['non_retryable', 'retry_exhausted', 'agent_unavailable'] as const
+export const TURN_ERROR_CAUSES = ['non_retryable', 'retry_exhausted', 'agent_unavailable', 'refusal'] as const
 
 /**
  * Why a turn ended terminally:
@@ -62,6 +62,8 @@ export const TURN_ERROR_CAUSES = ['non_retryable', 'retry_exhausted', 'agent_una
  * - `retry_exhausted`: transient error, but the retry budget ran out (or
  *   auto-retry is disabled)
  * - `agent_unavailable`: no agent runtime was available to run the turn
+ * - `refusal`: a provider safety filter declined the request; never retried,
+ *   because the same strand history would be declined again
  */
 export type TurnErrorCause = (typeof TURN_ERROR_CAUSES)[number]
 
@@ -112,6 +114,15 @@ export interface ResponseChunk {
   rawError?: string
   /** Secret-free structure of a provider 4xx rejection, set on `error` chunks only. */
   diagnostic?: ProviderErrorDiagnostic
+  /** Set on `error` chunks when the provider's structural stop reason was a safety refusal. */
+  safetyRefusal?: boolean
+  /**
+   * Class of the provider error, decided ONCE at the runtime boundary from the
+   * structured error (HTTP status, error name/code, pi-ai stop reason) before
+   * any text (review R2, blocker 2). The runner uses it instead of
+   * re-classifying `rawError`; a fixed, log-safe token, never provider text.
+   */
+  errorClass?: LogSafeErrorClass
   /** Session ID associated with this chunk (used by task-injection streaming). */
   sessionId?: string
   /**

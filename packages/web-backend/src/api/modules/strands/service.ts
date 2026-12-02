@@ -17,6 +17,7 @@ import {
   markStrandRead,
   assignProjectIfUnset,
   buildStrandTaskTree,
+  findStrandTasks,
   createTag,
   dismissStrandProject,
   dismissStrandTasks,
@@ -726,7 +727,7 @@ export function createStrandsService(options: StrandsServiceOptions) {
    * fact would return short pages and a wrong offset. The candidate set is
    * bounded by the user's own strand count, and both filters combine as AND.
    */
-  function listStrands(userId: number, query: ListStrandsQuery): StrandWithReadState[] {
+  async function listStrands(userId: number, query: ListStrandsQuery): Promise<StrandWithReadState[]> {
     const { q, ...listQuery } = query
     if (!q && !query.attentionOnly && !query.unreadOnly) {
       return withReadState(userId, manager().listThreads(String(userId), listQuery))
@@ -734,7 +735,7 @@ export function createStrandsService(options: StrandsServiceOptions) {
 
     // `?q=` resolves to an id set as well (title + message content), so it
     // combines with the chips and every other filter as AND.
-    const hits = q ? searchStrands(db, userId, q, { includeArchived: query.includeArchived }) : null
+    const hits = q ? await searchStrands(db, userId, q, { includeArchived: query.includeArchived }) : null
     let ids = hits ? hits.ids : listStrandIdsForAttention(db, userId, { includeArchived: query.includeArchived })
     if (query.attentionOnly) {
       const attentions = getStrandAttentions(db, ids, { userId })
@@ -745,7 +746,11 @@ export function createStrandsService(options: StrandsServiceOptions) {
       ids = ids.filter(id => states.get(id)?.unread)
     }
     if (ids.length === 0) return []
-    const strands = withReadState(userId, manager().listThreads(String(userId), { ...listQuery, ids }))
+    // Search: title hits first, then hits in a tag or the visible preview,
+    // then message content only. Ranked in SQL before LIMIT/OFFSET, so a
+    // title hit far down the inbox is not pushed off the first page.
+    const matchClasses = hits ? [hits.titleIds, hits.metaIds] : undefined
+    const strands = withReadState(userId, manager().listThreads(String(userId), { ...listQuery, ids, matchClasses }))
     if (!hits) return strands
     return strands.map(strand => {
       const snippet = hits.snippets.get(strand.id)
@@ -810,8 +815,7 @@ export function createStrandsService(options: StrandsServiceOptions) {
    */
   function dismissStrandActivity(userId: number, strandId: string, body: StrandActivityIdsBody): { dismissed: string[]; dismissedAt: string } {
     requireStrand(userId, strandId)
-    const tree = buildStrandTaskTree(db, strandId, { include: 'all' })
-    const byId = new Map(tree.tasks.map(task => [task.id, task]))
+    const byId = findStrandTasks(db, strandId, body.ids)
     const unknown = body.ids.filter(id => !byId.has(id))
     if (unknown.length > 0) throw new StrandServiceError(404, 'task_not_found', 'Task is not part of this strand')
     const live = body.ids.filter(id => byId.get(id)!.status === 'running' || byId.get(id)!.status === 'paused')

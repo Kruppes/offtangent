@@ -14,10 +14,12 @@
  * It deliberately imports nothing from provider-config.ts (buildModel reads
  * from here); the refresh orchestration lives in live-model-refresh.ts.
  */
+import { isSafeModelId, noteUnsafeIds, safeModelName, safeToken } from './live-model-sanitize.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { getConfigDir } from './config.js'
+import { fsyncDirectory } from './fs-durable.js'
 
 /** Normalized metadata of one model from a provider's live `/models` answer. */
 export interface LiveModelInfo {
@@ -32,6 +34,16 @@ export interface LiveModelInfo {
   /** Default reasoning effort as reported by the API. */
   defaultEffort?: string
   imageInput: boolean
+  /** Output token limit as reported by the API (Anthropic `max_tokens`). */
+  maxTokens?: number
+  /** Model family the adapter derived (Anthropic `line`, Codex suffix, OpenAI family). */
+  family?: string
+  /** Anthropic: adaptive thinking supported. */
+  adaptiveThinking?: boolean
+  /** Anthropic: manual (budget) thinking `type: "enabled"` supported. */
+  budgetThinking?: boolean
+  /** Codex: lowest client version the backend serves the model to. */
+  minimalClientVersion?: string
   /**
    * Set when the model was listed before but is missing from the latest
    * answer. The entry is kept (an enabled model must keep resolving with its
@@ -40,9 +52,36 @@ export interface LiveModelInfo {
   missingSince?: string
 }
 
+/** A listed id the adapter filtered out (never in knownModels, decision E5). */
+export interface LiveModelRejection {
+  id: string
+  reason: string
+}
+
 export interface LiveModelCacheEntry {
   fetchedAt: string
   models: LiveModelInfo[]
+  /**
+   * Adapter that produced the entry (`kimi-coding`, `anthropic`,
+   * `openai-codex`, `openai`). Missing on entries written before the adapter
+   * registry, which were all Kimi Code.
+   */
+  kind?: string
+  /** Listed ids the adapter filtered out, with the reason. */
+  rejected?: LiveModelRejection[]
+  /** Visible warnings of the last successful run (e.g. Codex client version too old). */
+  warnings?: string[]
+}
+
+export interface SetLiveModelsOptions {
+  kind?: string
+  rejected?: LiveModelRejection[]
+  warnings?: string[]
+  /**
+   * Partial-answer guard: when false, ids missing from this answer are kept
+   * without getting `missingSince` (the answer looked incomplete).
+   */
+  markMissing?: boolean
 }
 
 export type LiveModelCacheFile = Record<string, LiveModelCacheEntry>
@@ -68,25 +107,31 @@ export function parseKimiModelsResponse(body: unknown): LiveModelInfo[] {
   if (!Array.isArray(data)) throw new Error('unexpected /models answer: no data array')
   const out: LiveModelInfo[] = []
   const seen = new Set<string>()
+  let unsafe = 0
   for (const raw of data) {
     const entry = asRecord(raw)
     const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
     if (!entry || !id || seen.has(id)) continue
+    // Review P0-N1: an id of an unsafe shape is dropped and only counted.
+    if (!isSafeModelId(id)) {
+      unsafe++
+      continue
+    }
     seen.add(id)
     const think = asRecord(entry.think_efforts)
     const efforts = Array.isArray(think?.valid_efforts)
-      ? think.valid_efforts.filter((e): e is string => typeof e === 'string' && e.length > 0)
+      ? think.valid_efforts.map(safeToken).filter((e): e is string => e !== undefined)
       : undefined
-    const defaultEffort = typeof think?.default_effort === 'string'
-      ? think.default_effort
-      : (typeof asRecord(entry.reasoning)?.effort === 'string' ? asRecord(entry.reasoning)!.effort as string : undefined)
+    const defaultEffort = think?.default_effort !== undefined
+      ? safeToken(think.default_effort)
+      : safeToken(asRecord(entry.reasoning)?.effort)
     const modalities = asRecord(entry.modalities)
     const inputModalities = Array.isArray(modalities?.input) ? modalities.input : []
     const limitContext = positiveInt(asRecord(entry.limit)?.context)
     const thinkingOnly = entry.supports_thinking_type === 'only'
     out.push({
       id,
-      name: typeof entry.display_name === 'string' && entry.display_name.trim() ? entry.display_name.trim() : id,
+      name: safeModelName(entry.display_name) ?? id,
       contextWindow: positiveInt(entry.context_length) ?? limitContext,
       reasoning: entry.supports_reasoning === true || thinkingOnly || (efforts?.length ?? 0) > 0,
       thinkingOnly,
@@ -95,7 +140,7 @@ export function parseKimiModelsResponse(body: unknown): LiveModelInfo[] {
       imageInput: entry.supports_image_in === true || inputModalities.includes('image'),
     })
   }
-  return out
+  return noteUnsafeIds(out, unsafe)
 }
 
 /**
@@ -182,6 +227,22 @@ export function resetLiveModelCache(): void {
   cache = null
   cacheMtimeMs = -1
   thinkingOnly.clear()
+  nextAttemptAt.clear()
+}
+
+/**
+ * Per-provider back-off after a 429 / 5xx with `retry-after` (in memory only,
+ * FINDINGS D6): refreshes before this time are skipped without a request.
+ */
+const nextAttemptAt = new Map<string, number>()
+
+export function getLiveModelNextAttemptAt(providerId: string): number | undefined {
+  return nextAttemptAt.get(providerId)
+}
+
+export function setLiveModelNextAttemptAt(providerId: string, at: number | undefined): void {
+  if (at === undefined) nextAttemptAt.delete(providerId)
+  else nextAttemptAt.set(providerId, at)
 }
 
 export function getLiveModelEntry(providerId: string): LiveModelCacheEntry | undefined {
@@ -197,15 +258,23 @@ export function getLiveModelInfo(providerId: string, modelId: string): LiveModel
  * now are kept with `missingSince` (first time seen missing); a model that
  * comes back loses the flag. Returns the ids that newly went missing.
  */
-export function setLiveModels(providerId: string, models: LiveModelInfo[], now = new Date()): string[] {
+export function setLiveModels(providerId: string, models: LiveModelInfo[], now = new Date(), options: SetLiveModelsOptions = {}): string[] {
   const current = loadCache()
   const listed = new Set(models.map(m => m.id))
   const previous = current[providerId]?.models ?? []
+  const markMissing = options.markMissing ?? true
   const missing = previous
     .filter(m => !listed.has(m.id))
-    .map(m => (m.missingSince ? m : { ...m, missingSince: now.toISOString() }))
-  const newlyMissing = previous.filter(m => !listed.has(m.id) && !m.missingSince).map(m => m.id)
-  const file = { ...current, [providerId]: { fetchedAt: now.toISOString(), models: [...models, ...missing] } }
+    .map(m => (m.missingSince || !markMissing ? m : { ...m, missingSince: now.toISOString() }))
+  const newlyMissing = markMissing ? previous.filter(m => !listed.has(m.id) && !m.missingSince).map(m => m.id) : []
+  const entry: LiveModelCacheEntry = {
+    fetchedAt: now.toISOString(),
+    models: [...models, ...missing],
+    ...(options.kind && { kind: options.kind }),
+    ...(options.rejected && options.rejected.length > 0 && { rejected: options.rejected }),
+    ...(options.warnings && options.warnings.length > 0 && { warnings: options.warnings }),
+  }
+  const file = { ...current, [providerId]: entry }
   writeCache(file)
   return newlyMissing
 }
@@ -215,12 +284,43 @@ function writeCache(file: LiveModelCacheFile): void {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   const target = cachePath()
   const tmp = `${target}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n', 'utf-8')
-  fs.renameSync(tmp, target)
+  // Follow-up review P1-N1: same durability as providers.json (file fsync,
+  // rename, directory fsync). No joint commit with providers.json: a crash
+  // between the two leaves "cache new, providers.json old", which the next
+  // run heals (providers.json decides knownModels/enabledModels/baseline).
+  let fd: number | undefined
+  try {
+    fd = fs.openSync(tmp, 'w')
+    fs.writeFileSync(fd, JSON.stringify(file, null, 2) + '\n', 'utf-8')
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    fs.renameSync(tmp, target)
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* already closed */ }
+    }
+    try { fs.rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    throw err
+  }
+  fsyncDirectory(dir)
   cache = file
   cacheMtimeMs = fileMtimeMs(target)
   cacheFile = target
   rebuildThinkingOnly()
+}
+
+/**
+ * Put a provider's cache entry back to an earlier state (undefined removes
+ * it). Used by the refresh when providers.json could not be written after
+ * the cache was, so cache and knownModels never diverge (FOLLOWUPS P2).
+ */
+export function restoreLiveModelEntry(providerId: string, entry: LiveModelCacheEntry | undefined): void {
+  if (!entry) {
+    deleteLiveModels(providerId)
+    return
+  }
+  writeCache({ ...loadCache(), [providerId]: entry })
 }
 
 export function deleteLiveModels(providerId: string): void {
@@ -246,6 +346,9 @@ const DOCUMENTED_THINKING_ONLY = /^k3\.1-pro(?:-|$)/
 function rebuildThinkingOnly(): void {
   thinkingOnly.clear()
   for (const entry of Object.values(cache ?? {})) {
+    // Kimi Code only: the guard below rewrites thinking maps by model id, so
+    // thinking-only flags of other adapters (Anthropic) must not leak in.
+    if (entry?.kind && entry.kind !== 'kimi-coding') continue
     for (const m of entry?.models ?? []) if (m.thinkingOnly) thinkingOnly.set(m.id, m)
   }
 }

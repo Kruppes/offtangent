@@ -962,7 +962,7 @@ describe('capture model selection', () => {
 
 
 it('keeps an explicitly selected specialist direct, while topic-only auto creates a Main Auto strand', async () => {
-  const automatic = await api('POST', '/api/captures', { text: 'Plan a samplebot campaign', destination: 'new_strand' })
+  const automatic = await api('POST', '/api/captures', { text: 'Plan a Newsletter campaign', destination: 'new_strand' })
   const autoCapture = automatic.body.capture as Capture
   expect(sessionManager.getThread('1', autoCapture.strandId!)).toMatchObject({ agentId: 'main', workingMode: 'auto' })
   const direct = await api('POST', '/api/captures', { text: 'Code a parser', destination: 'new_strand', agentId: 'coder' })

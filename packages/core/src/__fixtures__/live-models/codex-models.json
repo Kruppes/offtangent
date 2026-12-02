@@ -1,0 +1,1556 @@
+{
+ "_source": "GET https://chatgpt.com/backend-api/codex/models?client_version=0.170.0 (Bearer OAuth, chatgpt-account-id, originator codex_cli_rs) at 2026-11-19T08:24:57.690Z (body only, real answer)",
+ "models": [
+  {
+   "slug": "gpt-6.2-sol",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image",
+    "audio"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": "xhigh",
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 500000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6.2-Sol",
+   "description": "Fast, go-to model for coding and everyday work.",
+   "default_reasoning_level": "low",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.166.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 1,
+   "experimental_supported_tools": [
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "clock",
+    "literature_search_query",
+    "multi_agent_v2_in_code_mode"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "go",
+    "hc",
+    "hc_consumption",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "2x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "unavailable_for_model"
+   }
+  },
+  {
+   "slug": "gpt-6.2-astra",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": "xhigh",
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6.2-Astra",
+   "description": "Our most capable model for complex coding and professional work.",
+   "default_reasoning_level": "low",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.166.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 2,
+   "experimental_supported_tools": [
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "clock",
+    "literature_search_query",
+    "multi_agent_v2_in_code_mode"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "go",
+    "hc",
+    "hc_consumption",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "2x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "unavailable_for_model"
+   }
+  },
+  {
+   "slug": "gpt-6.1-terra",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": "xhigh",
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 500000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6.1 Terra",
+   "description": "Efficient model that excels at visual understanding and computer use.",
+   "default_reasoning_level": "low",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.153.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 3,
+   "experimental_supported_tools": [
+    "send_user_message_async",
+    "clock"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "unavailable_for_model"
+   }
+  },
+  {
+   "slug": "gpt-reserve",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v1",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": false,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": true,
+   "include_plugin_usage_instructions": true,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-Reserve",
+   "description": "Fast and affordable agentic coding model.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "hide",
+   "minimal_client_version": "0.144.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 4,
+   "experimental_supported_tools": [],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "gpt-6.1-sol",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": "xhigh",
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 500000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6.1-Sol",
+   "description": "Previous generation model for coding and everyday work.",
+   "default_reasoning_level": "low",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.153.0",
+   "supported_in_api": true,
+   "availability_nux": "\u2026",
+   "upgrade": null,
+   "priority": 5,
+   "experimental_supported_tools": [
+    "send_user_message_async",
+    "clock"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "2x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "unavailable_for_model"
+   }
+  },
+  {
+   "slug": "gpt-6-astra",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": "xhigh",
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6-Astra",
+   "description": "Previous generation model for complex coding and professional work.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.153.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 6,
+   "experimental_supported_tools": [
+    "send_user_message_async",
+    "clock"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "2x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "unavailable_for_model"
+   }
+  },
+  {
+   "slug": "gpt-6-sol",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": true,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6-Sol",
+   "description": "Legacy model for coding and everyday work.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.155.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 7,
+   "experimental_supported_tools": [
+    "send_user_message_async",
+    "clock"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "gpt-6-luna",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": true,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-6-Luna",
+   "description": "Fast and affordable model for easier tasks.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.155.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 8,
+   "experimental_supported_tools": [
+    "send_user_message_async",
+    "clock"
+   ],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "gpt-5.6-sol",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": false,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": true,
+   "include_plugin_usage_instructions": true,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-5.6-Sol",
+   "description": "Legacy model for coding and everyday work.",
+   "default_reasoning_level": "low",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.144.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 9,
+   "experimental_supported_tools": [],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "gpt-5.6-terra",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v2",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": false,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": true,
+   "include_plugin_usage_instructions": true,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-5.6-Terra",
+   "description": "Legacy balanced model for agentic coding.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "effort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.144.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 10,
+   "experimental_supported_tools": [],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "gpt-5.6-luna",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v1",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": false,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": true,
+   "include_plugin_usage_instructions": true,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "GPT-5.6-Luna",
+   "description": "Legacy fast model for simpler tasks.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "list",
+   "minimal_client_version": "0.144.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 11,
+   "experimental_supported_tools": [],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  },
+  {
+   "slug": "codex-auto-review",
+   "prefer_websockets": true,
+   "support_verbosity": true,
+   "default_verbosity": "low",
+   "apply_patch_tool_type": "freeform",
+   "web_search_tool_type": "text_and_image",
+   "web_search_provider": "standalone",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "supports_image_detail_original": true,
+   "truncation_policy": {
+    "mode": "tokens",
+    "limit": 10000
+   },
+   "supports_parallel_tool_calls": true,
+   "tool_mode": "code_mode_only",
+   "multi_agent_version": "v1",
+   "multi_agent_reasoning_effort": null,
+   "multi_agent_tools_in_code_mode": null,
+   "use_responses_lite": true,
+   "supports_reasoning_effort_updates": false,
+   "include_skills_usage_instructions": false,
+   "include_apps_usage_instructions": false,
+   "include_plugin_usage_instructions": false,
+   "guardian": null,
+   "node_repl_auto_review_required": false,
+   "node_repl_disabled": false,
+   "requires_sandboxed_review": false,
+   "allow_only_codex_cloud_agent_orchestrator": false,
+   "allow_only_chatgpt_workspace_executor": false,
+   "auto_review_model_override": null,
+   "model_specialty": null,
+   "context_window": 272000,
+   "max_context_window": 872000,
+   "auto_compact_token_limit": null,
+   "comp_hash": "3000",
+   "default_reasoning_summary": "none",
+   "display_name": "Codex Auto Review",
+   "description": "Automatic approval review model for Codex.",
+   "default_reasoning_level": "medium",
+   "supported_reasoning_levels": [
+    {
+     "effort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "effort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "effort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "effort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "effort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    }
+   ],
+   "shell_type": "shell_command",
+   "visibility": "hide",
+   "minimal_client_version": "0.98.0",
+   "supported_in_api": true,
+   "availability_nux": null,
+   "upgrade": null,
+   "priority": 12,
+   "experimental_supported_tools": [],
+   "available_in_plans": [
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "go",
+    "hc",
+    "hc_consumption",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team"
+   ],
+   "supports_search_tool": true,
+   "supports_experimental_context": false,
+   "default_service_tier": null,
+   "service_tiers": [
+    {
+     "id": "priority",
+     "name": "Fast",
+     "description": "1.5x speed, increased usage"
+    }
+   ],
+   "additional_speed_tiers": [
+    "fast"
+   ],
+   "supports_reasoning_summary_parameter": true,
+   "supports_reasoning_summaries": true,
+   "available_access_programs": {
+    "cyber": [
+     "standard"
+    ],
+    "daybreak_availability": "enrollment_required"
+   }
+  }
+ ]
+}

@@ -55,6 +55,7 @@
         :url="attachment.urlPath"
         :kind="isDictation(attachment, role) ? 'dictation' : 'file'"
         :name="isDictation(attachment, role) ? '' : attachment.originalName"
+        :signed="signedUrls"
       />
 
       <!-- Video: native controls, metadata only, never autoplay. -->
@@ -177,6 +178,11 @@ const props = defineProps<{
   attachments: ChatAttachment[]
   /** Role of the message; an audio file on a user message is its dictation. */
   role?: string
+  /**
+   * The urlPaths already carry their own short lived link token (held mail
+   * attachments): the access token must not be appended.
+   */
+  signedUrls?: boolean
 }>()
 
 const config = useRuntimeConfig()
@@ -215,10 +221,13 @@ function resolveUrl(urlPath: string, download = false): string {
   const base = `${config.public.apiBase}${urlPath}`
   const params = new URLSearchParams()
   if (download) params.set('download', '1')
-  const token = getAccessToken()
-  if (token) params.set('token', token)
+  if (!props.signedUrls) {
+    const token = getAccessToken()
+    if (token) params.set('token', token)
+  }
   const query = params.toString()
-  return query ? `${base}?${query}` : base
+  if (!query) return base
+  return `${base}${base.includes('?') ? '&' : '?'}${query}`
 }
 
 function formatBytes(size: number): string {

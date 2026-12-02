@@ -402,35 +402,35 @@ describe('token-logger', () => {
   })
 
   describe('queryToolCalls', () => {
-    it('returns paginated results', () => {
+    it('returns paginated results', async () => {
       const testDb = createDb()
 
       for (let i = 0; i < 10; i++) {
         logToolCall(testDb, { sessionId: 's1', toolName: 'shell', input: `cmd-${i}`, output: '{}', durationMs: 100 })
       }
 
-      const result = queryToolCalls(testDb, { page: 1, limit: 3 })
+      const result = await queryToolCalls(testDb, { page: 1, limit: 3 })
       expect(result.records).toHaveLength(3)
       expect(result.total).toBe(10)
       expect(result.totalPages).toBe(4)
       expect(result.page).toBe(1)
     })
 
-    it('searches across tool_name, input, and output', () => {
+    it('searches across tool_name, input, and output', async () => {
       const testDb = createDb()
 
       logToolCall(testDb, { sessionId: 's1', toolName: 'bash', input: 'echo hello', output: 'hello', durationMs: 10 })
       logToolCall(testDb, { sessionId: 's1', toolName: 'file_read', input: '/tmp/test', output: 'world', durationMs: 10 })
 
-      const result = queryToolCalls(testDb, { search: 'hello' })
+      const result = await queryToolCalls(testDb, { search: 'hello' })
       expect(result.records).toHaveLength(1)
       expect(result.records[0].toolName).toBe('bash')
 
-      const result2 = queryToolCalls(testDb, { search: 'file_read' })
+      const result2 = await queryToolCalls(testDb, { search: 'file_read' })
       expect(result2.records).toHaveLength(1)
     })
 
-    it('treats all background session types as task filter matches', () => {
+    it('treats all background session types as task filter matches', async () => {
       const testDb = createDb()
 
       testDb.prepare("INSERT INTO sessions (id, source, type) VALUES ('sess-main', 'web', 'interactive')").run()
@@ -445,7 +445,7 @@ describe('token-logger', () => {
       logToolCall(testDb, { sessionId: 'sess-cons', toolName: 'cons_call', input: '{}', output: '{}', durationMs: 10 })
       logToolCall(testDb, { sessionId: 'sess-loop', toolName: 'loop_call', input: '{}', output: '{}', durationMs: 10 })
 
-      const taskOnly = queryToolCalls(testDb, { sessionType: 'task' })
+      const taskOnly = await queryToolCalls(testDb, { sessionType: 'task' })
       expect(taskOnly.total).toBe(4)
       expect(taskOnly.records.every(r =>
         r.sessionType === 'task'
@@ -454,19 +454,31 @@ describe('token-logger', () => {
         || r.sessionType === 'loop_detection'
       )).toBe(true)
 
-      const mainOnly = queryToolCalls(testDb, { sessionType: 'main' })
+      const mainOnly = await queryToolCalls(testDb, { sessionType: 'main' })
       expect(mainOnly.total).toBe(1)
       expect(mainOnly.records[0].sessionId).toBe('sess-main')
     })
 
-    it('filters by session and tool name', () => {
+    it('filters by session and tool name', async () => {
       const testDb = createDb()
 
       logToolCall(testDb, { sessionId: 's1', toolName: 'bash', input: '{}', output: '{}', durationMs: 10 })
       logToolCall(testDb, { sessionId: 's2', toolName: 'bash', input: '{}', output: '{}', durationMs: 10 })
 
-      const result = queryToolCalls(testDb, { sessionId: 's1' })
+      const result = await queryToolCalls(testDb, { sessionId: 's1' })
       expect(result.total).toBe(1)
+    })
+
+    it('bounds input and output to the preview length plus one', async () => {
+      const testDb = createDb()
+      logToolCall(testDb, { sessionId: 's1', toolName: 'shell', input: 'i'.repeat(50), output: 'o'.repeat(5), durationMs: 1 })
+
+      const preview = await queryToolCalls(testDb, { previewChars: 10 })
+      expect(preview.records[0]!.input).toBe('i'.repeat(11))
+      expect(preview.records[0]!.output).toBe('o'.repeat(5))
+
+      const full = await queryToolCalls(testDb, {})
+      expect(full.records[0]!.input).toBe('i'.repeat(50))
     })
   })
 

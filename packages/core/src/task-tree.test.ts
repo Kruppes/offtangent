@@ -4,7 +4,9 @@ import type { Database } from './database.js'
 import { TaskStore, type Task, type TaskStatus, type TaskTriggerType } from './task-store.js'
 import {
   MAX_TASK_TREE_DEPTH,
+  MAX_TASK_TREE_NODES,
   buildStrandTaskTree,
+  findStrandTasks,
   buildTaskActivityFrame,
   resolveTaskStrandId,
 } from './task-tree.js'
@@ -240,6 +242,126 @@ describe('buildStrandTaskTree', () => {
     const tree = buildStrandTaskTree(db, strand, { include: 'all', maxNodes: 5 })
     expect(tree.tasks.length).toBe(5)
     expect(tree.truncated).toBe(true)
+  })
+})
+
+describe('buildStrandTaskTree node cap', () => {
+  function rootAt(strand: string, name: string, createdAt: string, children = 0): Task {
+    const sess = session(`s-${name}`, 'task', strand)
+    const root = task({ name, sessionId: sess, status: 'completed' })
+    db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run(createdAt, root.id)
+    for (let i = 0; i < children; i++) {
+      const child = task({ name: `${name}.${i}`, triggerSourceId: root.id, status: 'completed' })
+      db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run(createdAt.replace(/:00$/, `:0${i + 1}`), child.id)
+    }
+    return root
+  }
+
+  it('drops the oldest root branches and keeps the newest ones whole', () => {
+    const strand = session('strand-cap-dir', 'interactive')
+    rootAt(strand, 'r0', '2026-10-01 10:00:00', 2)
+    rootAt(strand, 'r1', '2026-10-02 10:00:00', 2)
+    rootAt(strand, 'r2', '2026-11-22 10:00:00', 2)
+    rootAt(strand, 'r3', '2026-11-23 10:00:00', 1)
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'all', maxNodes: 6 })
+    expect(tree.truncated).toBe(true)
+    expect(tree.tasks.map(t => t.name)).toEqual(['r2', 'r2.0', 'r2.1', 'r3', 'r3.0'])
+  })
+
+  it('keeps the newest tasks when more than MAX_TASK_TREE_NODES roots exist', () => {
+    const strand = session('strand-cap-200', 'interactive')
+    for (let i = 0; i < MAX_TASK_TREE_NODES + 20; i++) {
+      rootAt(strand, `old${i}`, `2026-10-31 ${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}:00`)
+    }
+    const fresh = rootAt(strand, 'fresh', '2026-11-23 09:00:00')
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'all' })
+    expect(tree.truncated).toBe(true)
+    expect(tree.tasks.length).toBe(MAX_TASK_TREE_NODES)
+    expect(tree.tasks.at(-1)!.id).toBe(fresh.id)
+    expect(tree.tasks.some(t => t.name === 'old0')).toBe(false)
+  })
+
+  it('keeps the root and its newest children when a single branch exceeds the cap', () => {
+    const strand = session('strand-cap-wide', 'interactive')
+    rootAt(strand, 'old', '2026-10-01 10:00:00')
+    const sess = session('s-wide', 'task', strand)
+    const root = task({ name: 'wide', sessionId: sess, status: 'completed' })
+    db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run('2026-11-01 10:00:00', root.id)
+    for (let i = 0; i < 6; i++) {
+      const child = task({ name: `w${i}`, triggerSourceId: root.id, status: 'completed' })
+      db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run(`2026-11-01 10:0${i}:01`, child.id)
+    }
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'all', maxNodes: 4 })
+    expect(tree.tasks.map(t => t.name)).toEqual(['wide', 'w3', 'w4', 'w5'])
+    expect(tree.tasks.slice(1).every(t => t.parentTaskId === root.id)).toBe(true)
+  })
+
+  it('include=active keeps an older running task ahead of 200 newer failed roots', () => {
+    const strand = session('strand-cap-live', 'interactive')
+    const live = task({ name: 'live', sessionId: session('s-live', 'task', strand), status: 'running' })
+    db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run('2026-10-01 10:00:00', live.id)
+    for (let i = 0; i < MAX_TASK_TREE_NODES; i++) {
+      const failed = task({ name: `f${i}`, sessionId: session(`s-f${i}`, 'task', strand), status: 'failed' })
+      db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?')
+        .run(`2026-11-22 ${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}:00`, failed.id)
+    }
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'active' })
+    expect(tree.truncated).toBe(true)
+    expect(tree.tasks.length).toBe(MAX_TASK_TREE_NODES)
+    expect(tree.activeCount).toBe(1)
+    expect(tree.tasks[0]!.id).toBe(live.id)
+    // The rest of the budget goes to the newest failures, the oldest one drops.
+    expect(tree.tasks.at(-1)!.name).toBe(`f${MAX_TASK_TREE_NODES - 1}`)
+    expect(tree.tasks.some(t => t.name === 'f0')).toBe(false)
+  })
+
+  it('include=all keeps a live sub-task and its ancestors in an old branch', () => {
+    const strand = session('strand-cap-live-sub', 'interactive')
+    const oldRoot = rootAt(strand, 'old', '2026-10-01 10:00:00', 2)
+    const paused = task({ name: 'old.paused', triggerSourceId: oldRoot.id, status: 'paused' })
+    db.prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run('2026-10-01 10:00:05', paused.id)
+    rootAt(strand, 'r1', '2026-11-22 10:00:00', 1)
+    rootAt(strand, 'r2', '2026-11-23 10:00:00', 1)
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'all', maxNodes: 4 })
+    expect(tree.truncated).toBe(true)
+    // Pinned: old + old.paused; then the newest whole branch (r2) fills the rest.
+    expect(tree.tasks.map(t => t.name)).toEqual(['old', 'old.paused', 'r2', 'r2.0'])
+    expect(tree.activeCount).toBe(1)
+  })
+
+  it('hasChildren stays a tree fact even when the cap hides the children', () => {
+    // Documented contract: hasChildren says the task has sub-tasks in the
+    // strand tree, not that they are in this response (clients treat it as a
+    // hint about nodes they may not have; include=active has always worked so).
+    const strand = session('strand-cap-haschildren', 'interactive')
+    const root = rootAt(strand, 'r', '2026-11-22 10:00:00', 2)
+
+    const tree = buildStrandTaskTree(db, strand, { include: 'all', maxNodes: 1 })
+    expect(tree.tasks.map(t => t.id)).toEqual([root.id])
+    expect(tree.tasks[0]!.hasChildren).toBe(true)
+  })
+})
+
+describe('findStrandTasks', () => {
+  it('finds tasks of the strand beyond the node cap and ignores foreign ids', () => {
+    const strand = session('strand-find', 'interactive')
+    const other = session('strand-find-other', 'interactive')
+    const ids: string[] = []
+    for (let i = 0; i < MAX_TASK_TREE_NODES + 5; i++) {
+      const t = task({ name: `t${i}`, sessionId: session(`s-find-${i}`, 'task', strand), status: 'completed' })
+      ids.push(t.id)
+    }
+    const sub = task({ name: 'sub', triggerSourceId: ids[0], status: 'failed' })
+    const foreign = task({ name: 'foreign', sessionId: session('s-find-foreign', 'task', other), status: 'failed' })
+
+    const found = findStrandTasks(db, strand, [ids[0]!, ids.at(-1)!, sub.id, foreign.id, 'nope'])
+    expect([...found.keys()].sort()).toEqual([ids[0]!, ids.at(-1)!, sub.id].sort())
+    expect(found.get(sub.id)).toMatchObject({ status: 'failed', parentTaskId: ids[0] })
   })
 })
 

@@ -317,7 +317,8 @@ describe('regression: single sign-ins behave exactly as on main', () => {
     const ia = issuer('anth')
     const ik = issuer('kimi', { extra: { region: 'intl' } })
     const providersJson = path.join(tmpDir, 'config', 'providers.json')
-    const write = vi.spyOn(fs, 'writeFileSync')
+    // providers.json is replaced atomically (temp file + rename): one rename onto it = one write.
+    const write = vi.spyOn(fs, 'renameSync')
 
     const [cc, ca, ck] = await Promise.all([
       refreshOAuthCredentialsLocked(codex.id, ic.auth, cred('CODEX_OWN_ACCESS', 'CODEX_OWN_REFRESH')),
@@ -332,7 +333,7 @@ describe('regression: single sign-ins behave exactly as on main', () => {
     expect(reload(codex.id).oauthCredentials?.refresh).toBe('codex_REFRESH_1')
     expect(reload(anth.id).oauthCredentials?.refresh).toBe('anth_REFRESH_1')
     expect(reload(kimi.id).oauthCredentials?.refresh).toBe('kimi_REFRESH_1')
-    expect(write.mock.calls.filter(c => c[0] === providersJson)).toHaveLength(3)
+    expect(write.mock.calls.filter(c => c[1] === providersJson)).toHaveLength(3)
   })
 
   it('refreshing one of them leaves the other two byte-identical; a valid token is not refreshed at all', async () => {

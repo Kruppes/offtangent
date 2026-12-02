@@ -266,7 +266,7 @@ describe('email approval', () => {
     expect(resolvedStatuses).toEqual(['failed'])
   })
 
-  it('recovers entries stuck in approved after a crash so they can be retried', async () => {
+  it('recovers entries stuck in approved after a crash so they can be retried after confirmation', async () => {
     const stuck = seed({ status: 'approved' })
     const stale = new Date(Date.now() - 60 * 60 * 1000).toISOString()
     db.prepare('UPDATE email_send_log SET updated_at = ? WHERE id = ?').run(stale, stuck.id)
@@ -276,7 +276,10 @@ describe('email approval', () => {
     expect(getEmailSendLogEntry(db, stuck.id)!.status).toBe('failed')
     expect(getEmailSendLogEntry(db, inFlight.id)!.status).toBe('approved')
 
-    const retried = await service().retry(stuck.id, { name: 'alice' })
+    // The outcome is unknown (H4): a plain retry is refused, a confirmed one sends.
+    expect(await service().retry(stuck.id, { name: 'alice' })).toMatchObject({ ok: false, code: 'outcome_unknown' })
+    expect(sendMessage).not.toHaveBeenCalled()
+    const retried = await service().retry(stuck.id, { name: 'alice' }, { confirmUncertain: true, expectedAttemptId: getEmailSendLogEntry(db, stuck.id)!.sendAttemptId })
     expect(retried.ok).toBe(true)
     expect(retried.entry!.status).toBe('sent')
   })

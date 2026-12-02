@@ -232,6 +232,14 @@ interface QueuedMessage {
    * runs as its own turn, in the place it reserved). Unset once settled false.
    */
   steerGate?: Promise<boolean>
+  /**
+   * `ChatState.stopGeneration` when the message was queued. A `/stop` bumps
+   * the chat's generation, so it stops exactly the messages queued before it
+   * (the running one, the queue is cleared); a message sent after the `/stop`
+   * runs normally even while the stopped run still winds down (review
+   * 2026-11-22 round 2, finding B).
+   */
+  stopGeneration?: number
 }
 
 interface PendingBatch {
@@ -246,7 +254,17 @@ interface ChatState {
   pendingBatch: PendingBatch | null
   queue: QueuedMessage[]
   processing: boolean
-  abortRequested: boolean
+  /** Bumped by every `/stop` that met a running task, see `QueuedMessage.stopGeneration`. */
+  stopGeneration: number
+  /** Ends the queue's wait on a steer gate; `/stop` calls it (the stopped gate's place is gone). */
+  cancelGateWait?: () => void
+  /**
+   * Strand of the turn this chat is processing right now (null between
+   * turns). `/stop` aborts only this strand, so a Telegram stop never ends a
+   * turn the user runs in a parallel web strand (strand turn chains,
+   * 2026-11-22).
+   */
+  activeSessionId: string | null
 }
 
 /** One turn handed to the shared runner on behalf of a Telegram chat. */
@@ -631,7 +649,8 @@ export class TelegramBot {
       pendingBatch: null,
       queue: [],
       processing: false,
-      abortRequested: false,
+      stopGeneration: 0,
+      activeSessionId: null,
     }
 
     this.chatStates.set(chatKey, state)
@@ -1230,7 +1249,7 @@ export class TelegramBot {
       // Route to agent for processing (same path as text messages)
       const chatKey = getChatKey(ctx)
       const state = this.getOrCreateChatState(chatKey)
-      state.queue.push({ ctx, text: messageText, attachments: [upload] })
+      this.enqueue(state, { ctx, text: messageText, attachments: [upload] })
       this.emitQueueDepthChanged()
       await this.processQueue(chatKey)
     } catch (err) {
@@ -1383,7 +1402,7 @@ export class TelegramBot {
       await this.steerOrQueue(chatKey, state, batch)
       return
     }
-    state.queue.push({ ctx: batch.ctx, text: batch.text, replyContext: batch.replyContext })
+    this.enqueue(state, { ctx: batch.ctx, text: batch.text, replyContext: batch.replyContext })
     this.emitQueueDepthChanged()
 
     await this.processQueue(chatKey)
@@ -1403,7 +1422,7 @@ export class TelegramBot {
     const agentUserId = this.resolveUserId(ctx)
     const numericUserId = this.resolveNumericUserId(ctx)
     const queueIt = async (persistedMessageId?: number, userEventSent = false): Promise<void> => {
-      state.queue.push({
+      this.enqueue(state, {
         ctx,
         text: batch.text,
         replyContext: batch.replyContext,
@@ -1424,7 +1443,12 @@ export class TelegramBot {
     }
     let sessionId: string
     try {
-      sessionId = this.agentCore.getSessionManager().getOrCreateSession(agentUserId, 'telegram', this.agentId).id
+      // The strand of the running turn: an interjection may only steer that
+      // turn (the runner offers it to the named strand only), even when the
+      // persona's active session moved on meanwhile (e.g. the user opened
+      // another strand on the web).
+      sessionId = state.activeSessionId
+        ?? this.agentCore.getSessionManager().getOrCreateSession(agentUserId, 'telegram', this.agentId).id
     } catch {
       await queueIt()
       return
@@ -1462,7 +1486,7 @@ export class TelegramBot {
       userEventSent: true,
       steerGate: offer.settled,
     }
-    state.queue.push(placeholder)
+    this.enqueue(state, placeholder)
     this.onChatEvent?.({
       type: 'user_message',
       userId: numericUserId,
@@ -1483,12 +1507,23 @@ export class TelegramBot {
         return
       }
       delete placeholder.steerGate
+      // A /stop cleared the queue meanwhile: the interjection was sent before
+      // the stop and is stopped with it (the /stop reply counted it). No
+      // "waits" notice for a message that will never run (review 2026-11-22
+      // round 2, systematic pass: Telegram stop x unsettled steer).
+      if (!state.queue.includes(placeholder)) return
       markUserMessageSteerState(this.db, messageId, { queued: true })
       this.emitQueueDepthChanged()
       await this.safeSendMessage(ctx, '⏳ Wartet, bis der Lauf fertig ist.')
     }).catch((err) => {
       console.error('[telegram] Steer fallback failed:', err)
     })
+  }
+
+  /** Queue a message, stamped with the chat's current stop generation. */
+  private enqueue(state: ChatState, message: QueuedMessage): void {
+    message.stopGeneration = state.stopGeneration
+    state.queue.push(message)
   }
 
   private async processQueue(chatKey: string): Promise<void> {
@@ -1503,9 +1538,16 @@ export class TelegramBot {
         const queuedMessage = state.queue[0]!
         // A reserved steer place: wait until the steer settled (at the latest
         // when the running turn ends). Delivered → dropped; else it runs here.
+        // A /stop ends the wait at once: it removed this place, and a message
+        // sent after it must not wait for the agent to settle the old steer
+        // (review 2026-11-22 round 3, deploy condition).
         const delivered = queuedMessage.steerGate
-          ? await queuedMessage.steerGate.catch(() => false)
+          ? await Promise.race([
+            queuedMessage.steerGate.catch(() => false),
+            new Promise<boolean>((resolve) => { state.cancelGateWait = () => resolve(false) }),
+          ])
           : false
+        state.cancelGateWait = undefined
         const index = state.queue.indexOf(queuedMessage)
         // Gone meanwhile (kill switch) or delivered as a steer: nothing to run.
         if (index < 0 || delivered) {
@@ -1519,7 +1561,7 @@ export class TelegramBot {
       }
     } finally {
       state.processing = false
-      state.abortRequested = false
+      state.activeSessionId = null
       this.emitQueueDepthChanged()
       this.cleanupChatState(chatKey)
     }
@@ -1593,6 +1635,12 @@ export class TelegramBot {
     if (!state) return
 
     const { ctx, text, attachments, replyContext, agentText, preambleToolCalls } = queuedMessage
+    // Stopped: a `/stop` arrived after this message was queued. Bound to the
+    // message, not to the processing loop, so a message sent after the
+    // `/stop` is never discarded with the stopped one (review 2026-11-22
+    // round 2, finding B).
+    // Compared inline (`state.stopGeneration !== generation`) at each check.
+    const generation = queuedMessage.stopGeneration ?? state.stopGeneration
     const agentUserId = this.resolveUserId(ctx)
     const numericUserId = this.resolveNumericUserId(ctx)
     // Agent sees the reply context wrapped as a pseudo-system hint on its own
@@ -1605,8 +1653,26 @@ export class TelegramBot {
     // Resolve session ID from SessionManager (aligns chat_messages with session tracking)
     // Fork: persona-aware session (pass this.agentId as the 3rd arg). Upstream
     // 0.27.0 renamed the local user id to `agentUserId` (from resolveUserId).
-    const smSession = this.agentCore.getSessionManager().getOrCreateSession(agentUserId, 'telegram', this.agentId)
+    //
+    // The turn names this strand explicitly (strand turn chains, 2026-11-22),
+    // so AgentCore no longer re-resolves the persona's active session for it.
+    // The resolution it used to do runs HERE, once, so the user row, the turn
+    // and its reply stay in one strand:
+    // - A row of this message is (or was already) persisted into the active
+    //   session: continue it. This is what the agent's re-resolution always
+    //   returned, because the just-persisted row was part of the history its
+    //   topic-shift check looked at.
+    // - Nothing gets persisted (chat not linked to a web user, no DB): run the
+    //   topic-shift check with the message text, as AgentCore did before.
+    const sessionManager = this.agentCore.getSessionManager()
+    const persistsUserRow = !!(this.db && numericUserId) || !!attachments?.length
+      || queuedMessage.persistedMessageId !== undefined
+    const smSession = persistsUserRow
+      ? sessionManager.getOrCreateSession(agentUserId, 'telegram', this.agentId)
+      : sessionManager.resolveSession(agentUserId, 'telegram', messageForAgent, this.agentId)
     const sessionId = smSession.id
+    // The strand `/stop` targets while this message is processed.
+    state.activeSessionId = sessionId
 
     // Save user message to chat_messages (if linked to a web user)
     // Skip if this came from handleIncomingAttachment (already saved).
@@ -1658,6 +1724,12 @@ export class TelegramBot {
 
       let outcome: TurnOutcome
       try {
+        // A /stop that arrived while this run still awaited (typing action,
+        // strand resolution, …) found no runner turn to abort yet: it only
+        // bumped the stop generation. Checked here, synchronously before the turn starts,
+        // so the stopped message never reaches the model (review 2026-11-22,
+        // finding 3).
+        if (state.stopGeneration !== generation) return
         // Merge (upstream 0.27.0): the streaming loop, persistence, stall
         // watchdog and auto-retry now live in the shared TurnRunner, driven via
         // consumeTurn(). Persona attribution flows through `agentId: this.agentId`
@@ -1682,7 +1754,7 @@ export class TelegramBot {
         await statusLine?.finish()
       }
 
-      if (state.abortRequested) return
+      if (state.stopGeneration !== generation) return
 
       if (outcome.text.trim() || outcome.uploads.length > 0) {
         await this.sendAssistantResponseToTelegram(chatId, outcome.text, outcome.uploads)
@@ -1695,7 +1767,7 @@ export class TelegramBot {
             console.warn('[telegram] Voice reply failed (text already sent):', (ttsErr as Error).message)
           }
         }
-      } else if (!state.abortRequested) {
+      } else if (state.stopGeneration === generation) {
         // Empty turn: the model produced neither text nor uploads and no
         // error chunk (which would have landed in fullResponse). Silence is
         // never an acceptable reply to a direct user message — incident
@@ -1711,7 +1783,7 @@ export class TelegramBot {
       if (outcome.error) await this.sendTurnErrorPrompt(chatId, outcome.error)
 
     } catch (err) {
-      if (state.abortRequested) {
+      if (state.stopGeneration !== generation) {
         return
       }
 
@@ -1827,6 +1899,13 @@ export class TelegramBot {
         source: input.source,
         attachments: input.attachments,
         preambleToolCalls: input.preambleToolCalls,
+        // The strand is resolved before the turn starts (the user row is
+        // already persisted into it): name it, so the turn runs in that
+        // strand's own execution chain instead of being a persona-wide
+        // barrier, and the agent continues exactly this strand instead of
+        // re-resolving the persona's active session (strand turn chains,
+        // 2026-11-22).
+        explicitSessionId: input.sessionId,
         ...(input.inputMode ? { inputMode: input.inputMode } : {}),
         ...(input.replyToInteractionId ? { replyToInteractionId: input.replyToInteractionId } : {}),
       })
@@ -1992,7 +2071,7 @@ export class TelegramBot {
   private async enqueueAgentTurn(ctx: Context, typedText: string, reply: SlashCommandAgentTurn): Promise<void> {
     const chatKey = getChatKey(ctx)
     const state = this.getOrCreateChatState(chatKey)
-    state.queue.push({
+    this.enqueue(state, {
       ctx,
       text: typedText,
       agentText: reply.text,
@@ -2215,7 +2294,8 @@ export class TelegramBot {
    */
   private async sendTurnErrorPrompt(chatId: string | number, error: TurnErrorInfo): Promise<void> {
     const text = formatTurnErrorMessage(error)
-    const canRetry = this.turnRetry !== null && error.messageId !== undefined
+    // No Retry button for a safety refusal (operator decision 2026-11-22).
+    const canRetry = this.turnRetry !== null && error.messageId !== undefined && error.cause !== 'refusal'
 
     try {
       const message = await this.bot.api.sendMessage(chatId, text, {
@@ -2407,12 +2487,25 @@ export class TelegramBot {
     }
 
     state.queue = []
-    state.abortRequested = hadActiveTask
+    // Stops the message being processed (queued before this /stop); a
+    // message sent after it carries the new generation and runs.
+    if (hadActiveTask) state.stopGeneration += 1
+    state.cancelGateWait?.()
     this.emitQueueDepthChanged()
 
     if (hadActiveTask) {
+      // Strand-local: only the turn(s) of the strand this chat is working
+      // in. Turns of the same user in parallel (web) strands keep running
+      // (strand turn chains, 2026-11-22; before, this was abortTurn(user) and
+      // ended every strand of the user). Before this run's message resolved
+      // its strand, the chat's strand is the persona's active session (peeked,
+      // never created); without one no runner turn of this chat exists yet,
+      // and the bumped stop generation alone stops the run.
       try {
-        this.turnRunner.abortTurn(this.resolveUserId(ctx))
+        const userId = this.resolveUserId(ctx)
+        const sessionId = state.activeSessionId
+          ?? this.agentCore.getSessionManager().getSession(userId, this.agentId)?.id
+        if (sessionId) this.turnRunner.abortTurnInSession(userId, sessionId)
       } catch (err) {
         console.error('Error aborting Telegram task:', err)
       }

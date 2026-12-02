@@ -7,7 +7,9 @@ import type { EmailAccount } from './email-account-store.js'
 import type { EmailClient, EmailMessage, EmailMessageSummary } from './email-client.js'
 import { EmailSendUnknownOutcomeError } from './email-client.js'
 import { EMAIL_SENDING_UNKNOWN_REASON } from './email-send-log.js'
-import type { UpdateEmailSendLogInput, CreateEmailSendLogInput, EmailSendLogEntry } from './email-send-log.js'
+import type { EmailSendLogAttachment } from './email-send-log.js'
+import { freezeEmailAttachments, sha256Buffer } from './email-approval-attachments.js'
+import type { UpdateEmailSendLogConditions, UpdateEmailSendLogInput, CreateEmailSendLogInput, EmailSendLogEntry } from './email-send-log.js'
 import {
   createEmailDeleteTool,
   createEmailDownloadAttachmentTool,
@@ -638,7 +640,7 @@ describe('createEmailSendTool', () => {
       statusHistory.push(input.status)
       return entry as unknown as EmailSendLogEntry
     })
-    const updateSend = vi.fn((id: string, input: UpdateEmailSendLogInput) => {
+    const updateSend = vi.fn((id: string, input: UpdateEmailSendLogInput, _conditions?: UpdateEmailSendLogConditions) => {
       updates.push({ id, input })
       const target = entries.find(entry => entry.id === id)
       if (!target) return null
@@ -748,14 +750,24 @@ describe('createEmailSendTool', () => {
       body: 'All good.',
     })
 
-    // "failed" would invite a second send of a mail that may already be out.
+    // A plain "failed" would invite a second send of a mail that may already be
+    // out. H4: the entry is closed right away as failed with outcome UNKNOWN, so
+    // a retry needs the Sent-folder search or a human's confirmation.
     expect(details(result).error).toBe(true)
-    expect(details(result).status).toBe('sending')
+    expect(details(result).status).toBe('failed')
     expect(details(result).outcome).toBe('unknown')
     expect(text(result)).toContain('Versand-Ergebnis unbekannt, nicht erneut senden, Send-Log prüfen')
     expect(text(result)).not.toContain('Failed to send email')
-    expect(log.statusHistory).toEqual(['sending', 'sending'])
-    expect(log.entries[0]).toMatchObject({ status: 'sending', reason: EMAIL_SENDING_UNKNOWN_REASON })
+    expect(log.statusHistory).toEqual(['sending', 'failed'])
+    expect(log.entries[0]).toMatchObject({
+      status: 'failed',
+      sendOutcome: 'unknown',
+      reason: EMAIL_SENDING_UNKNOWN_REASON,
+    })
+    // Every write after the handover is tied to this attempt.
+    const attemptId = log.entries[0]!.sendAttemptId
+    expect(attemptId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(log.updateSend.mock.calls[0]![2]).toEqual({ attemptId, fromStatus: ['sending', 'failed'] })
   })
 
   it('sends to an allowlisted recipient and logs it as sent', async () => {
@@ -945,7 +957,8 @@ describe('createEmailSendTool', () => {
       })
 
       const sent = (client.sendMessage as ReturnType<typeof vi.fn>).mock.calls[0][1]
-      expect(sent.attachments).toEqual([{ filename: 'report.pdf', path: path.join(workspace, 'report.pdf') }])
+      // Bytes from the checked descriptor, no path SMTP would open again later.
+      expect(sent.attachments).toEqual([{ filename: 'report.pdf', content: Buffer.from('pdf-bytes') }])
       expect(log.entries[0].attachments).toEqual([
         { filename: 'report.pdf', path: path.join(workspace, 'report.pdf'), size: 9 },
       ])
@@ -966,6 +979,181 @@ describe('createEmailSendTool', () => {
         attachments: ['nope.txt'],
       })
       expect(text(missing)).toContain('was not found')
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('direct send ships the bytes read at check time, not a path that could be swapped before SMTP opens it', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-send-'))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-outside-'))
+    try {
+      const report = path.join(workspace, 'report.pdf')
+      fs.writeFileSync(report, 'checked-bytes')
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'api-key=hunter2')
+      const client = mockClient({
+        sendMessage: vi.fn().mockImplementation(async () => {
+          // Swap the workspace file for a symlink to a secret while SMTP "runs".
+          fs.rmSync(report)
+          fs.symlinkSync(path.join(outside, 'secret.txt'), report)
+          return sendResult()
+        }),
+      })
+      const { deps } = sendDeps(makeAccount(allowlisted), client, workspace)
+      await createEmailSendTool(deps).execute('c1', { to: ['boss@example.com'], subject: 'Hi', body: 'Hello', attachments: ['report.pdf'] })
+      const sent = (client.sendMessage as ReturnType<typeof vi.fn>).mock.calls[0][1]
+      expect(sent.attachments).toHaveLength(1)
+      expect(sent.attachments[0].path).toBeUndefined()
+      expect(Buffer.from(sent.attachments[0].content).toString()).toBe('checked-bytes')
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('direct send refuses hard links and files over the size limit before anything is logged or sent', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-send-'))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-outside-'))
+    const saved = process.env.EMAIL_APPROVAL_MAX_ATTACHMENT_MB
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'api-key=hunter2')
+      fs.linkSync(path.join(outside, 'secret.txt'), path.join(workspace, 'innocent.txt'))
+      fs.writeFileSync(path.join(workspace, 'big.bin'), Buffer.alloc(4096, 1))
+      process.env.EMAIL_APPROVAL_MAX_ATTACHMENT_MB = '0.001'
+      const client = mockClient({ sendMessage: vi.fn().mockResolvedValue(sendResult()) })
+      const { deps, log } = sendDeps(makeAccount(allowlisted), client, workspace)
+      const linked = await createEmailSendTool(deps).execute('c1', { to: ['boss@example.com'], subject: 'Hi', body: 'Hello', attachments: ['innocent.txt'] })
+      expect(details(linked).error).toBe(true)
+      expect(text(linked)).toContain('hard link')
+      expect(text(linked)).not.toContain(outside)
+      const big = await createEmailSendTool(deps).execute('c1', { to: ['boss@example.com'], subject: 'Hi', body: 'Hello', attachments: ['big.bin'] })
+      expect(details(big).error).toBe(true)
+      expect(text(big)).toContain('larger than the limit')
+      expect(client.sendMessage).not.toHaveBeenCalled()
+      expect(log.entries).toHaveLength(0)
+    } finally {
+      if (saved === undefined) delete process.env.EMAIL_APPROVAL_MAX_ATTACHMENT_MB
+      else process.env.EMAIL_APPROVAL_MAX_ATTACHMENT_MB = saved
+      fs.rmSync(workspace, { recursive: true, force: true })
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a workspace symlink that leads outside the workspace, for direct and held sends', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-send-'))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-outside-'))
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'api-key=hunter2')
+      fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(workspace, 'report.pdf'))
+      fs.symlinkSync(outside, path.join(workspace, 'share'))
+      for (const requireApproval of [false, true]) {
+        const client = mockClient({ sendMessage: vi.fn().mockResolvedValue(sendResult()) })
+        const { deps, log } = sendDeps(makeAccount({ ...allowlisted, requireApproval }), client, workspace)
+        for (const attachment of ['report.pdf', 'share/secret.txt']) {
+          const result = await createEmailSendTool(deps).execute('c1', {
+            to: ['boss@example.com'],
+            subject: 'Hi',
+            body: 'Hello',
+            attachments: [attachment],
+          })
+          expect(details(result).error).toBe(true)
+          expect(text(result)).toContain('outside the workspace')
+        }
+        expect(client.sendMessage).not.toHaveBeenCalled()
+        expect(log.entries).toHaveLength(0)
+      }
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('attaches a file of a project symlinked into the workspace from a configured extra root, for direct and held sends', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-send-'))
+    const share = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-share-'))
+    const frozenRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-frozen-'))
+    try {
+      fs.mkdirSync(path.join(share, 'project', 'out'), { recursive: true })
+      fs.writeFileSync(path.join(share, 'project', 'out', 'offer.pdf'), '%PDF-1.4 offer')
+      fs.symlinkSync(path.join(share, 'project'), path.join(workspace, 'project'))
+      vi.stubEnv('EMAIL_ATTACHMENT_EXTRA_ROOTS', share)
+      for (const requireApproval of [false, true]) {
+        const client = mockClient({ sendMessage: vi.fn().mockResolvedValue(sendResult()) })
+        const { deps, log } = sendDeps(makeAccount({ ...allowlisted, requireApproval }), client, workspace)
+        const result = await createEmailSendTool({
+          ...deps,
+          freezeAttachments: (attachments, options) => freezeEmailAttachments(attachments, frozenRoot, options),
+        }).execute('c1', {
+          to: [requireApproval ? 'stranger@evil.com' : 'boss@example.com'],
+          subject: 'Hi',
+          body: 'Hello',
+          attachments: ['project/out/offer.pdf'],
+        })
+        expect(details(result).error).not.toBe(true)
+        expect(log.entries).toHaveLength(1)
+        expect(log.entries[0].attachments?.[0]?.filename).toBe('offer.pdf')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      for (const dir of [workspace, share, frozenRoot]) fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('passes the workspace to the freezer of a held mail', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-hold-'))
+    try {
+      fs.writeFileSync(path.join(workspace, 'report.pdf'), 'x')
+      const client = mockClient({ sendMessage: vi.fn() })
+      const { deps } = sendDeps(makeAccount({ ...allowlisted, requireApproval: true }), client, workspace)
+      const freezeAttachments = vi.fn((attachments: EmailSendLogAttachment[]) => attachments)
+      await createEmailSendTool({ ...deps, freezeAttachments })
+        .execute('c1', { to: ['stranger@evil.com'], subject: 'Hi', body: 'Hello', attachments: ['report.pdf'] })
+      expect(freezeAttachments).toHaveBeenCalledWith(expect.any(Array), { workspaceDir: workspace })
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('freezes attachments of a held mail so the approval ships the bytes it showed', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-hold-'))
+    const frozenRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-frozen-'))
+    try {
+      fs.writeFileSync(path.join(workspace, 'report.pdf'), '%PDF-1.4 bytes')
+      const client = mockClient({ sendMessage: vi.fn() })
+      const { deps, log } = sendDeps(makeAccount({ ...allowlisted, requireApproval: true }), client, workspace)
+
+      const result = await createEmailSendTool({
+        ...deps,
+        freezeAttachments: (attachments, options) => freezeEmailAttachments(attachments, frozenRoot, options),
+      }).execute('c1', { to: ['stranger@evil.com'], subject: 'Hi', body: 'Hello', attachments: ['report.pdf'] })
+
+      expect(details(result).status).toBe('pending')
+      const [held] = log.entries[0].attachments ?? []
+      expect(held!.path).toBeUndefined()
+      expect(held!.sourcePath).toBe(path.join(workspace, 'report.pdf'))
+      expect(held!.sha256).toBe(sha256Buffer(Buffer.from('%PDF-1.4 bytes')))
+      expect(fs.readFileSync(path.join(frozenRoot, held!.frozenPath!), 'utf8')).toBe('%PDF-1.4 bytes')
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+      fs.rmSync(frozenRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('does not hold a mail whose attachments cannot be frozen', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-email-hold-'))
+    try {
+      fs.writeFileSync(path.join(workspace, 'report.pdf'), 'x')
+      const client = mockClient({ sendMessage: vi.fn() })
+      const { deps, log } = sendDeps(makeAccount({ ...allowlisted, requireApproval: true }), client, workspace)
+
+      const result = await createEmailSendTool({
+        ...deps,
+        freezeAttachments: () => { throw new Error('disk full') },
+      }).execute('c1', { to: ['stranger@evil.com'], subject: 'Hi', body: 'Hello', attachments: ['report.pdf'] })
+
+      expect(details(result).error).toBe(true)
+      expect(text(result)).toContain('disk full')
+      expect(log.entries).toHaveLength(0)
     } finally {
       fs.rmSync(workspace, { recursive: true, force: true })
     }

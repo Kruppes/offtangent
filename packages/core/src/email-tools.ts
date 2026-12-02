@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { Type } from 'typebox'
 import {
@@ -8,9 +9,10 @@ import {
   listEmailAccounts,
 } from './email-account-store.js'
 import type { EmailAccount } from './email-account-store.js'
-import { createEmailClient, EmailSendUnknownOutcomeError, formatAddress, parseAddressList } from './email-client.js'
+import { createEmailClient, createOutgoingMessageId, EmailSendUnknownOutcomeError, formatAddress, parseAddressList } from './email-client.js'
 import type { EmailClient, EmailClientAccount, EmailOutgoingAttachment } from './email-client.js'
 import { notifyEmailApprovalRequested } from './email-approval-notifier.js'
+import { freezeEmailAttachments, getEmailAttachmentExtraRoots, readEmailWorkspaceAttachments, resolveAllowedAttachmentRoots } from './email-approval-attachments.js'
 import { evaluateEmailSendPolicy } from './email-send-policy.js'
 import {
   createEmailSendLogEntry,
@@ -18,7 +20,7 @@ import {
   EMAIL_SENDING_UNKNOWN_REASON,
   updateEmailSendLogEntry,
 } from './email-send-log.js'
-import type { CreateEmailSendLogInput, EmailSendLogAttachment, EmailSendLogEntry, UpdateEmailSendLogInput } from './email-send-log.js'
+import type { CreateEmailSendLogInput, EmailSendLogAttachment, EmailSendLogEntry, UpdateEmailSendLogConditions, UpdateEmailSendLogInput } from './email-send-log.js'
 import { getDatabase } from './database.js'
 import { getWorkspaceDir } from './workspace.js'
 
@@ -36,8 +38,13 @@ export interface EmailToolsDeps {
   listAccounts?: () => { id: string; name: string }[]
   getAccount?: (id: string) => EmailAccount | null
   workspaceDir?: () => string
+  freezeAttachments?: (attachments: EmailSendLogAttachment[], options: { workspaceDir: string }) => EmailSendLogAttachment[]
   logSend?: (input: CreateEmailSendLogInput) => EmailSendLogEntry
-  updateSend?: (id: string, input: UpdateEmailSendLogInput) => EmailSendLogEntry | null
+  updateSend?: (
+    id: string,
+    input: UpdateEmailSendLogInput,
+    conditions?: UpdateEmailSendLogConditions,
+  ) => EmailSendLogEntry | null
 }
 
 interface ResolvedDeps {
@@ -45,8 +52,13 @@ interface ResolvedDeps {
   listAccounts: () => { id: string; name: string }[]
   getAccount: (id: string) => EmailAccount | null
   workspaceDir: () => string
+  freezeAttachments: (attachments: EmailSendLogAttachment[], options: { workspaceDir: string }) => EmailSendLogAttachment[]
   logSend: (input: CreateEmailSendLogInput) => EmailSendLogEntry
-  updateSend: (id: string, input: UpdateEmailSendLogInput) => EmailSendLogEntry | null
+  updateSend: (
+    id: string,
+    input: UpdateEmailSendLogInput,
+    conditions?: UpdateEmailSendLogConditions,
+  ) => EmailSendLogEntry | null
 }
 
 function resolveDeps(deps: EmailToolsDeps = {}): ResolvedDeps {
@@ -55,8 +67,9 @@ function resolveDeps(deps: EmailToolsDeps = {}): ResolvedDeps {
     listAccounts: deps.listAccounts ?? (() => listEmailAccounts().map(a => ({ id: a.id, name: a.name }))),
     getAccount: deps.getAccount ?? getEmailAccountDecrypted,
     workspaceDir: deps.workspaceDir ?? getWorkspaceDir,
+    freezeAttachments: deps.freezeAttachments ?? ((attachments, options) => freezeEmailAttachments(attachments, undefined, options)),
     logSend: deps.logSend ?? (input => createEmailSendLogEntry(getDatabase(), input)),
-    updateSend: deps.updateSend ?? ((id, input) => updateEmailSendLogEntry(getDatabase(), id, input)),
+    updateSend: deps.updateSend ?? ((id, input, conditions) => updateEmailSendLogEntry(getDatabase(), id, input, conditions)),
   }
 }
 
@@ -727,12 +740,38 @@ export function appendHtmlSignature(html: string, signature: string): string {
   return `${html}\n<br><br>--<br>\n${escapeHtml(trimmed).replace(/\n/g, '<br>\n')}`
 }
 
-/** Workspace-relative attachment path, rejecting anything outside the workspace. */
-export function resolveWorkspaceFile(workspaceDir: string, requested: string): string | null {
+/**
+ * Workspace-relative attachment path, rejecting anything outside the workspace —
+ * also a path that only leads out through a symlink (file or directory), unless
+ * it leads into one of the configured extra roots (`EMAIL_ATTACHMENT_EXTRA_ROOTS`,
+ * e.g. the share that holds symlinked projects). A path that does not exist yet
+ * passes here and fails on the later stat.
+ */
+export function resolveWorkspaceFile(
+  workspaceDir: string,
+  requested: string,
+  extraRoots: string[] = getEmailAttachmentExtraRoots(),
+): string | null {
   const candidate = path.resolve(workspaceDir, requested)
-  const relative = path.relative(workspaceDir, candidate)
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null
-  return candidate
+  if (!isWithin(workspaceDir, candidate)) return null
+  let realCandidate: string
+  try {
+    realCandidate = fs.realpathSync(candidate)
+  } catch {
+    return candidate
+  }
+  let allowedRoots: string[]
+  try {
+    allowedRoots = resolveAllowedAttachmentRoots(workspaceDir, extraRoots)
+  } catch {
+    return null
+  }
+  return allowedRoots.some(root => isWithin(root, realCandidate)) ? candidate : null
+}
+
+function isWithin(base: string, candidate: string): boolean {
+  const relative = path.relative(base, candidate)
+  return Boolean(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
 function toStringList(value: unknown): string[] {
@@ -853,7 +892,6 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
 
       const workspaceDir = resolved.workspaceDir()
       const attachmentMeta: EmailSendLogAttachment[] = []
-      const outgoingAttachments: EmailOutgoingAttachment[] = []
       for (const requested of toStringList(attachments)) {
         const filePath = resolveWorkspaceFile(workspaceDir, requested)
         if (!filePath) {
@@ -869,7 +907,6 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
         }
         const filename = path.basename(filePath)
         attachmentMeta.push({ filename, path: filePath, size })
-        outgoingAttachments.push({ filename, path: filePath })
       }
 
       const text = appendSignature(body, account.value.signature)
@@ -906,7 +943,15 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
       }
 
       if (policy.decision === 'pending') {
-        const entry = resolved.logSend({ ...logBase, status: 'pending', reason: policy.reason })
+        // Pin the attachments now: the reviewer previews these copies and the
+        // approved send ships exactly them, whatever happens in the workspace.
+        let frozen: EmailSendLogAttachment[]
+        try {
+          frozen = resolved.freezeAttachments(attachmentMeta, { workspaceDir })
+        } catch (err) {
+          return fail(`Could not hold the email for approval: attachments could not be frozen (${errorText(err)}).`)
+        }
+        const entry = resolved.logSend({ ...logBase, attachments: frozen, status: 'pending', reason: policy.reason })
         await notifyEmailApprovalRequested(entry)
         return ok(
           `Email is waiting for human approval (account "${account.value.name}"): ${policy.reason} ` +
@@ -915,10 +960,31 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
         )
       }
 
+      // Direct send: the bytes come from a checked descriptor (same rules as
+      // freezing), never a path SMTP would open again later.
+      let outgoingAttachments: EmailOutgoingAttachment[]
+      try {
+        outgoingAttachments = readEmailWorkspaceAttachments(attachmentMeta, { workspaceDir })
+      } catch (err) {
+        return fail(`Could not attach the files: ${errorText(err)}`)
+      }
+
       // The log entry is written BEFORE the SMTP handover. If the process dies
       // (or the tool call times out) between handover and answer, the attempt
       // is still on record as `sending`, so nobody sends the same mail twice.
-      const entry = resolved.logSend({ ...logBase, status: 'sending', reason: policy.reason })
+      // The Message-ID is fixed and stored now too, so an interrupted attempt
+      // can later be found in the Sent folder instead of being sent again (H4).
+      // The attempt token makes every later write conditional on this very
+      // attempt, so a late answer can never overwrite a newer retry.
+      const outgoingMessageId = createOutgoingMessageId(account.value.smtpUser)
+      const sendAttemptId = randomUUID()
+      const entry = resolved.logSend({
+        ...logBase,
+        status: 'sending',
+        reason: policy.reason,
+        outgoingMessageId,
+        sendAttemptId,
+      })
 
       try {
         const result = await resolved.client.sendMessage(toClientAccount(account.value), {
@@ -932,16 +998,27 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
           ...(references.length > 0 ? { references } : {}),
           ...(outgoingAttachments.length > 0 ? { attachments: outgoingAttachments } : {}),
           appendToSentFolder: account.value.appendToSentFolder,
+          messageId: outgoingMessageId,
         })
 
-        resolved.updateSend(entry.id, {
-          status: 'sent',
-          reason: policy.reason,
-          messageId: result.messageId,
-          sentAt: new Date().toISOString(),
-        })
+        // Clears a stale "unknown" left by a sweep that ran meanwhile: the
+        // question is answered now. No row back means a newer, confirmed retry
+        // took the entry over meanwhile: the mail may now be out twice.
+        const recorded = resolved.updateSend(
+          entry.id,
+          {
+            status: 'sent',
+            reason: policy.reason,
+            messageId: result.messageId,
+            errorMessage: null,
+            sendOutcome: null,
+            sentAt: new Date().toISOString(),
+          },
+          { attemptId: sendAttemptId, fromStatus: ['sending', 'failed'] },
+        )
 
-        const notes = htmlDropped ? ' HTML sending is disabled for this account — sent as plain text.' : ''
+        const notes = (htmlDropped ? ' HTML sending is disabled for this account — sent as plain text.' : '')
+          + (recorded ? '' : ' A newer send attempt for this entry was started meanwhile; check the send log and the Sent folder for a duplicate.')
         return ok(
           `Email sent to ${recipientsTo.join(', ')} (account "${account.value.name}", subject "${effectiveSubject}").${notes}`,
           {
@@ -957,24 +1034,55 @@ export function createEmailSendTool(deps: EmailToolsDeps = {}): AgentTool {
       } catch (err) {
         const message = errorText(err)
         // A timeout (or any failure after the connection stood) does NOT prove
-        // the mail stayed here. Saying "failed" would invite a second send of a
-        // mail that is already out, so the entry stays `sending` (the startup
-        // sweep closes it as "outcome unknown") and the agent is told to check
-        // the send log instead of retrying.
+        // the mail stayed here. The entry is closed right away as failed with
+        // outcome UNKNOWN (H4): a retry then searches the Sent folder and
+        // otherwise needs a human's confirmation, and the agent is told to
+        // check the send log instead of retrying.
+        const supersededNote = ' A newer send attempt for this entry was started meanwhile, so this result was not recorded; check the send log and the Sent folder for a duplicate.'
         if (err instanceof EmailSendUnknownOutcomeError) {
-          resolved.updateSend(entry.id, {
-            status: 'sending',
-            reason: EMAIL_SENDING_UNKNOWN_REASON,
-            errorMessage: message,
-          })
+          const recordedUnknown = resolved.updateSend(
+            entry.id,
+            {
+              status: 'failed',
+              reason: EMAIL_SENDING_UNKNOWN_REASON,
+              errorMessage: message,
+              sendOutcome: 'unknown',
+            },
+            { attemptId: sendAttemptId, fromStatus: ['sending', 'failed'] },
+          )
+          if (!recordedUnknown) {
+            return fail(`${EMAIL_SEND_UNKNOWN_OUTCOME_MESSAGE} (${message})${supersededNote}`, {
+              accountId: account.value.id,
+              logId: entry.id,
+              // `outcome` describes this attempt; no log status is claimed.
+              outcome: 'unknown',
+              notRecorded: true,
+            })
+          }
           return fail(`${EMAIL_SEND_UNKNOWN_OUTCOME_MESSAGE} (${message})`, {
             accountId: account.value.id,
             logId: entry.id,
-            status: 'sending',
+            status: 'failed',
             outcome: 'unknown',
           })
         }
-        resolved.updateSend(entry.id, { status: 'failed', errorMessage: message })
+        // A definite failure only lands while the attempt is still open; a
+        // sweep's "unknown" in the meantime stays.
+        const recordedFailure = resolved.updateSend(
+          entry.id,
+          { status: 'failed', errorMessage: message },
+          { attemptId: sendAttemptId, fromStatus: ['sending'] },
+        )
+        // No row back: either a newer attempt owns the entry, or the sweep
+        // already marked this attempt unknown (that doubt stays).
+        const notRecordedNote = ' This result was not recorded: the entry was already marked "outcome unknown" or a newer send attempt took it over; check the send log and the Sent folder.'
+        if (!recordedFailure) {
+          return fail(`Failed to send email: ${message}${notRecordedNote}`, {
+            accountId: account.value.id,
+            logId: entry.id,
+            notRecorded: true,
+          })
+        }
         return fail(`Failed to send email: ${message}`, {
           accountId: account.value.id,
           logId: entry.id,

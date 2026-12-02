@@ -47,16 +47,28 @@ export interface StrandsController {
   undismissActivity: (req: AuthenticatedRequest, res: Response) => void
 }
 
+function fail(res: Response, context: string, err: unknown): void {
+  if (err instanceof StrandServiceError) {
+    res.status(err.status).json({ error: err.message, code: err.code })
+    return
+  }
+  console.error(`[strands] ${context}:`, err)
+  res.status(500).json({ error: `${context}: ${(err as Error).message}` })
+}
+
 function run(res: Response, context: string, fn: () => void): void {
   try {
     fn()
   } catch (err) {
-    if (err instanceof StrandServiceError) {
-      res.status(err.status).json({ error: err.message, code: err.code })
-      return
-    }
-    console.error(`[strands] ${context}:`, err)
-    res.status(500).json({ error: `${context}: ${(err as Error).message}` })
+    fail(res, context, err)
+  }
+}
+
+async function runAsync(res: Response, context: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn()
+  } catch (err) {
+    fail(res, context, err)
   }
 }
 
@@ -85,8 +97,8 @@ export function createStrandsController(service: StrandsService): StrandsControl
         res.status(400).json({ error: parsed.error, code: parsed.code })
         return
       }
-      run(res, 'Failed to list strands', () => {
-        res.json({ strands: service.listStrands(req.user!.userId, parsed.value) })
+      void runAsync(res, 'Failed to list strands', async () => {
+        res.json({ strands: await service.listStrands(req.user!.userId, parsed.value) })
       })
     },
 

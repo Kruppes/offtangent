@@ -7,6 +7,7 @@ import { parseTaskRouting, serializeTaskRouting } from './task-policy.js'
 import type { TaskRouting } from './task-policy.js'
 import { normalizeWorkerProfile } from './lean-worker-profile.js'
 import type { WorkerProfile } from './lean-worker-profile.js'
+import { ensureGoalSchema } from './goal-store.js'
 
 export type TaskStatus = 'running' | 'paused' | 'completed' | 'failed'
 export type TaskTriggerType = 'user' | 'agent' | 'cronjob' | 'heartbeat' | 'consolidation'
@@ -381,6 +382,9 @@ export function initTasksTable(db: Database): void {
     // Column already exists
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_agent_notified_at ON tasks(agent_notified_at)')
+
+  // Goal mode (Spec v2 S1): goal_* columns, goal_rounds, goal_outbox.
+  ensureGoalSchema(db)
 }
 
 /**

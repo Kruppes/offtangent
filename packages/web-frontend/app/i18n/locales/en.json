@@ -114,6 +114,7 @@
     "sessionSummary": "Session Summary",
     "thinking": "Thinking",
     "turnError": "Turn failed",
+    "turnErrorRefusal": "Declined by the provider's safety filter",
     "turnErrorRetried": "{count}× retried",
     "turnErrorRetry": "Retry",
     "scrollToBottom": "Scroll to bottom",
@@ -1664,7 +1665,28 @@
       "approvedBy": "Approved by {user}",
       "rejectedBy": "Rejected by {user}",
       "staleSending": "Stuck in sending for more than 15 minutes — outcome unknown. Check the sent folder or the recipient before sending again.",
-      "listLabel": "Sent emails"
+      "listLabel": "Sent emails",
+      "edit": {
+        "start": "Edit",
+        "save": "Save changes",
+        "open": "Open",
+        "removeAttachment": "Remove",
+        "keepAttachment": "Keep",
+        "attachmentRemoved": "Will be removed",
+        "recipientHint": "Separate addresses with commas. Saving re-checks the account allowlist; nothing is sent until you approve.",
+        "htmlDropped": "Changing the text drops the agent's HTML version; only the text is sent.",
+        "notFrozen": "Held before attachments were frozen — no preview, no checksum.",
+        "revision": "Edited {count}× before approval"
+      },
+      "uncertain": {
+        "short": "Delivery unclear – may already be sent",
+        "check": "Check",
+        "title": "Delivery unclear",
+        "body": "Sending broke off after the mail was handed to the mail server. It may already have reached the recipients. Check the account's Sent folder first (and ask the recipient if in doubt). Sending again can produce a duplicate.",
+        "messageId": "Message-ID to search for",
+        "confirm": "I checked the Sent folder and want to send it again anyway.",
+        "retry": "Send again anyway"
+      }
     },
     "sentLogSubtitle": "Mails the agent sent or queued for approval."
   },
@@ -2988,5 +3010,22 @@
     },
     "infoEco": "What does Eco do?",
     "infoCw": "Context window details"
+  },
+  "strandView": {
+    "history": "History",
+    "canvas": "Canvas",
+    "modes": "Strand view",
+    "details": "Details",
+    "openList": "Open strand list",
+    "closeList": "Close strand list",
+    "canvasEmpty": "No canvas view in this strand yet",
+    "canvasCount": "{count} view | {count} views",
+    "documents": "Canvas documents",
+    "backToHistory": "Back to history",
+    "attentionQuestion": "A question is waiting in the history",
+    "attentionError": "An error occurred in the history",
+    "attentionRunning": "Answer running in the history",
+    "showInHistory": "Show in history",
+    "newRevision": "new"
   }
 }

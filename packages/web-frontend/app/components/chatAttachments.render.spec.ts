@@ -9,10 +9,22 @@
  *
  * Run: npx vitest run --config packages/web-frontend/vitest.render.config.ts
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createSSRApp, defineComponent, h, ref, computed } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ChatAttachments from './ChatAttachments.vue'
+
+// The real player only resolves its source on play; the stub resolves it at
+// render time so the URL the bubble would play is visible in the HTML.
+vi.mock('./audio/AudioPlayer.vue', async () => {
+  const { defineComponent: define, h: hh } = await import('vue')
+  return {
+    default: define({
+      props: { resolve: { type: Function, required: true }, clipId: String, label: String, durationHint: Number, showRate: Boolean },
+      setup: props => () => hh('audio', { 'data-play-src': (props.resolve as () => string)() }),
+    }),
+  }
+})
 import { mapHistoryRows, type ChatHistoryRow } from '~/composables/useChat'
 
 const globals = globalThis as Record<string, unknown>
@@ -20,6 +32,7 @@ globals.ref = ref
 globals.computed = computed
 globals.useRuntimeConfig = () => ({ public: { apiBase: 'https://ot.example' } })
 globals.useAuth = () => ({ getAccessToken: () => 'jwt-token' })
+globals.useI18n = () => ({ t: (key: string) => key })
 
 const IconStub = defineComponent({
   props: { name: { type: String, default: '' } },
@@ -91,5 +104,58 @@ describe('an outgoing file rendered from history', () => {
     const [message] = mapHistoryRows([{ ...APK_ROW, metadata: undefined }])
     expect(message!.attachments).toEqual([])
     expect(await render(message!.attachments!)).toBe('<!---->')
+  })
+})
+
+describe('held mail attachments with signed link urls (M6)', () => {
+  const signedPdf = {
+    kind: 'file',
+    originalName: 'offer.pdf',
+    storedName: 'offer.pdf',
+    relativePath: 'log-1/0',
+    urlPath: '/api/email/sent-log/log-1/attachments/0?t=mail-att.v1.abc.0.123.sig',
+    mimeType: 'application/pdf',
+    size: 1234,
+  }
+
+  async function renderSigned(): Promise<string> {
+    const app = createSSRApp(ChatAttachments, { attachments: [signedPdf], signedUrls: true })
+    app.component('AppIcon', IconStub)
+    app.config.globalProperties.$t = (key: string) => key
+    return await renderToString(app)
+  }
+
+  it('never appends the access token and keeps the link token intact', async () => {
+    const html = await renderSigned()
+    expect(html).not.toContain('jwt-token')
+    expect(html).not.toContain('token=')
+    expect(html).toContain('https://ot.example/api/email/sent-log/log-1/attachments/0?t=mail-att.v1.abc.0.123.sig&amp;download=1')
+  })
+
+  it('plays a signed audio attachment without the access token and with the link token intact', async () => {
+    const signedAudio = {
+      ...signedPdf,
+      originalName: 'memo.mp3',
+      storedName: 'memo.mp3',
+      urlPath: '/api/email/sent-log/log-1/attachments/1?t=mail-att.v1.abc.1.123.sig',
+      mimeType: 'audio/mpeg',
+    }
+    const app = createSSRApp(ChatAttachments, { attachments: [signedAudio], signedUrls: true })
+    app.component('AppIcon', IconStub)
+    app.config.globalProperties.$t = (key: string) => key
+    const html = await renderToString(app)
+    expect(html).toContain('data-play-src="https://ot.example/api/email/sent-log/log-1/attachments/1?t=mail-att.v1.abc.1.123.sig"')
+    expect(html).not.toContain('jwt-token')
+    expect(html).not.toContain('token=')
+  })
+
+  it('still plays an ordinary audio upload with the access token', async () => {
+    const html = await render([{ ...signedPdf, originalName: 'memo.mp3', storedName: 'memo.mp3', urlPath: '/api/uploads/2026/memo.mp3', mimeType: 'audio/mpeg' }])
+    expect(html).toContain('data-play-src="https://ot.example/api/uploads/2026/memo.mp3?token=jwt-token"')
+  })
+
+  it('still appends the access token for ordinary uploads', async () => {
+    const html = await render([{ ...signedPdf, urlPath: '/api/uploads/2026/x.pdf' }])
+    expect(html).toContain('token=jwt-token')
   })
 })

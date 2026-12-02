@@ -1,4 +1,6 @@
 import { guardScopedWrites } from './scoped-write-guard.js'
+import { loadRetryPolicy } from './turn-retry.js'
+import type { RetryPolicy } from './turn-retry.js'
 import { getCurrentTaskExecutionContext } from './task-execution-context.js'
 import { recordContextManifest } from './context-provenance.js'
 import { readStrandWorkingMode, strandWorkingModePrompt } from './strand-working-mode.js'
@@ -19,7 +21,8 @@ import { Type } from 'typebox'
 import type { Database } from './database.js'
 import { logTokenUsage, logToolCall } from './token-logger.js'
 import { RequestProbeRecorder, type RequestProbeHint } from './request-probe.js'
-import { errorClass, errorTextClass, formatProviderErrorDiagnostic, providerErrorDiagnostic, publicProviderError, withRawError } from './log-safe-error.js'
+import { errorClass, errorTextClass, formatProviderErrorDiagnostic, isSafetyRefusal, providerErrorClass, providerErrorDiagnostic, publicErrorForClass, publicProviderError, SAFETY_REFUSAL_NOTICE, statedStatus, withRawError } from './log-safe-error.js'
+import type { LogSafeErrorClass } from './log-safe-error.js'
 import { estimateCost, getApiKeyForProvider, buildModel, buildStreamFn, loadProvidersDecrypted, parseProviderModelId, getProviderDefaultModel, resolvePromptProfileOptions } from './provider-config.js'
 import type { ProviderConfig } from './provider-config.js'
 import type { ProviderManager } from './provider-manager.js'
@@ -67,6 +70,8 @@ import {
   sliceFileForPrompt,
   READ_FILE_MAX_BYTES,
 } from './tool-output-limits.js'
+import { describePreparedImage, prepareImageForModel, sniffImageMime } from './image-input.js'
+import { applyVisionPolicy, stripImageData } from './vision-fallback.js'
 
 /** Fixed notices of the runtime itself; safe to show as they are. */
 const CORRUPTED_CONTEXT_NOTICE = '⚠️ Der Gesprächskontext war beschädigt und wurde automatisch zurückgesetzt. Bitte sende deine letzte Nachricht noch einmal.'
@@ -187,6 +192,12 @@ export interface AgentRuntimeOptions {
    * Defaults to 'main'.
    */
   agentId?: string
+  /**
+   * Retry policy overrides for this runtime's transport retry (merged over
+   * `settings.json` `retry`, read per request). Production omits it; tests
+   * pin it so they do not depend on the settings of the machine they run on.
+   */
+  retryPolicy?: Partial<RetryPolicy>
 }
 
 export interface AgentRuntimeBoundary {
@@ -440,13 +451,14 @@ export function createYoloTools(): AgentTool[] {
     label: 'Read File',
     description:
       'Read the contents of a file at the given path. Long files are returned in slices: pass `offset` (and ' +
-      'optionally `limit`) to read the next part. Binary files return metadata only.',
+      'optionally `limit`) to read the next part. Images (png, jpeg, gif, webp) are returned as an image you can ' +
+      'see (downscaled to max 1600 px). Other binary files return metadata only.',
     parameters: Type.Object({
       path: Type.String({ description: 'Path to the file to read' }),
       offset: Type.Optional(Type.Number({ description: 'Character offset to start reading at (default 0).' })),
       limit: Type.Optional(Type.Number({ description: 'Characters to return (default and maximum: the prompt cap).' })),
     }),
-    execute: async (_toolCallId, params) => {
+    execute: async (_toolCallId, params, signal) => {
       const { path: filePath, offset, limit } = params as { path: string; offset?: number; limit?: number }
       const maxChars = loadHeuristics().toolOutput.readFileMaxChars
       try {
@@ -465,6 +477,34 @@ export function createYoloTools(): AgentTool[] {
         }
 
         const buffer = fs.readFileSync(resolved)
+        // Raster images (png/jpeg/gif/webp by magic bytes) go to the model as
+        // an image block. A model without vision gets a labelled description
+        // instead (vision-fallback.ts, applied in transformContext).
+        const imageMime = sniffImageMime(buffer)
+        if (imageMime) {
+          const prepared = await prepareImageForModel(buffer, imageMime, { signal })
+          if (prepared.ok) {
+            return {
+              content: [
+                { type: 'text' as const, text: describePreparedImage(resolved, prepared) },
+                { type: 'image' as const, data: prepared.data, mimeType: prepared.mimeType },
+              ],
+              details: {
+                path: resolved, size: buffer.length, bytes: buffer.length, mime: imageMime, image: true,
+                width: prepared.originalWidth, height: prepared.originalHeight,
+                ...(prepared.resized ? { sentWidth: prepared.width, sentHeight: prepared.height, sentMime: prepared.mimeType, sentBytes: prepared.bytes } : {}),
+              },
+            }
+          }
+          // Broken or unscalable image: the usual binary metadata answer,
+          // plus why it was not shown.
+          const binaryReason = detectBinaryContent(buffer)
+          const base = describeUnreadableFile({ path: resolved, bytes: buffer.length, mime: imageMime, kind: 'binary', reason: binaryReason.binary ? binaryReason.reason : 'null-byte' })
+          return {
+            content: [{ type: 'text' as const, text: `${base} Not shown as image: ${prepared.message}.` }],
+            details: { path: resolved, size: buffer.length, bytes: buffer.length, mime: imageMime, binary: true, imageError: prepared.reason },
+          }
+        }
         const binary = detectBinaryContent(buffer)
         if (binary.binary) {
           const mime = guessMimeType(resolved, buffer)
@@ -722,9 +762,40 @@ export function createYoloTools(): AgentTool[] {
 }
 
 /**
- * Check if an error is a retryable pre-stream error (429, 5xx, connection refused).
+ * Check if an error is a retryable pre-stream error (429, 5xx, connection
+ * refused), i.e. whether the provider fallback may take over.
+ *
+ * Structured first (review R3, blocker 1), the same order the runner uses for
+ * its retry decision:
+ * 1. a structured HTTP status on the error decides alone: 429 and 5xx fall
+ *    back, every other status (401/403 auth, 400, ...) does not, whatever the
+ *    message quotes ("... HTTP 503 ...");
+ * 2. the class the runtime already decided ({@link providerErrorClass}):
+ *    rate limit, network and `http_5xx` fall back (review R4: a structured
+ *    `ECONNRESET` whose diagnosis quotes "HTTP 401" still falls back);
+ * 3. auth, a safety refusal, a proven context overflow and an abort never do;
+ * 4. only then a status the text clearly states (leading `503 ...`,
+ *    `HTTP 401 ...`, `API error (429)`) decides like step 1; a bare number
+ *    inside free text is not a status;
+ * 5. only an error without any of these (a legacy plain text error) goes
+ *    through the text match below.
  */
-export function isRetryablePreStreamError(err: unknown): boolean {
+export function isRetryablePreStreamError(err: unknown, cls: LogSafeErrorClass = providerErrorClass(err)): boolean {
+  const transport = (status: number) => status === 429 || (status >= 500 && status <= 599)
+  if (typeof err === 'object' && err !== null) {
+    const e = err as { status?: unknown; statusCode?: unknown }
+    const status = typeof e.status === 'number' ? e.status : typeof e.statusCode === 'number' ? e.statusCode : null
+    if (status !== null) return transport(status)
+  }
+  if (cls === 'rate_limited' || cls === 'network' || /^http_5\d\d$/.test(cls)) return true
+  if (cls === 'auth' || cls === 'safety_refusal' || cls === 'context_overflow' || cls === 'aborted') return false
+  const stated = statedStatus(err instanceof Error ? err.message : String(err))
+  if (stated !== null) return transport(stated)
+  return isRetryablePreStreamText(err)
+}
+
+/** Legacy text match of {@link isRetryablePreStreamError}, for errors without a class. */
+function isRetryablePreStreamText(err: unknown): boolean {
   const message = (err instanceof Error ? err.message : String(err)).toLowerCase()
 
   // HTTP 429 rate limit
@@ -770,9 +841,24 @@ export function isCorruptedContextError(err: unknown): boolean {
  * abandoned but its run never settled, this leaks into the NEXT turn even
  * though nothing is really running — recoverable by force-clearing the stale run.
  */
+/**
+ * The exact, fixed messages pi-agent-core throws when a run is still active.
+ * Matched by equality, never by substring: a provider text that merely
+ * QUOTES "already processing" is not the internal busy state (review R2,
+ * blocker 3).
+ */
+const AGENT_BUSY_MESSAGES: ReadonlySet<string> = new Set([
+  'Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.',
+  'Agent is already processing. Wait for completion before continuing.',
+  'Agent is already processing. Wait for completion before resetting.',
+  'Agent is already processing.',
+])
+
 export function isAgentBusyError(err: unknown): boolean {
-  const message = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase()
-  return message.includes('already processing')
+  // A provider response carries an HTTP status; the internal busy state never does.
+  if (typeof err === 'object' && err !== null && ('status' in err || 'statusCode' in err)) return false
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  return AGENT_BUSY_MESSAGES.has(message)
 }
 
 /**
@@ -813,6 +899,7 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
   private providerManager?: ProviderManager
   private getCurrentToolUserId: () => number | undefined
   private agentId: string
+  private readonly retryPolicyOverrides?: Partial<RetryPolicy>
   /** S1-B: whether this runtime offers `ask_user` (and the prompt says so). */
   /**
    * Whether THIS turn offers ask_user (tool + prompt hint). Decided at every
@@ -850,6 +937,7 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
     this.providerManager = options.providerManager
     this.getCurrentToolUserId = options.getCurrentToolUserId ?? (() => undefined)
     this.agentId = options.agentId ?? 'main'
+    this.retryPolicyOverrides = options.retryPolicy
 
     // Ensure memory/config structure exists before prompt assembly.
     ensureMemoryStructure(options.memoryDir)
@@ -951,6 +1039,10 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
         // hitting the same replica/entry across turns.
         {
           getSessionId: () => this.currentSessionId ?? undefined,
+          // Chat turns are retried as a whole by turn-runner (settings.retry):
+          // keep the transport layer to one retry so the two do not multiply.
+          turnRetry: true,
+          loadRetryPolicy: () => ({ ...loadRetryPolicy(), ...this.retryPolicyOverrides }),
           // Native Ollama only (never consulted for other apis): the CURRENT
           // session's own row, read once per request. A task session carries
           // its own snapshot (inheritEcoMode at task start), so a resume reads
@@ -967,7 +1059,7 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
       // carries an orphan in the first place. A drop here means an upstream
       // mutation path slipped past — surfaced as console.error with a
       // secret-free structural dump.
-      transformContext: async (messages) => {
+      transformContext: async (messages, signal) => {
         const { messages: bounded, dropped, drops } = sanitizeHistoryBoundaries(messages)
         if (dropped) {
           console.error(
@@ -1010,9 +1102,20 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
         // history, or persisted MCP rows of the strand — is refused whole.
         const targetLocal = this.isModelStrictlyLocal()
         if (!targetLocal) this.assertNoPrivateMcpContext(cleaned)
-        let gated = cleaned
-        if (cleaned.some(m => (m as { role?: string; toolName?: unknown }).role === 'toolResult' && typeof (m as { toolName?: unknown }).toolName === 'string' && ((m as { toolName: string }).toolName).startsWith('mcp_'))) {
-          gated = withholdLocalOnlyMcpOutput(cleaned, targetLocal)
+        // Vision (read_file images): images reach a vision model as images;
+        // a model without image input gets a labelled description from the
+        // fallback vision model. Fail open to the unchanged context.
+        let viewed = cleaned
+        try {
+          const vision = await applyVisionPolicy(cleaned, { model: this.model, provider: this.providerConfig }, { signal })
+          viewed = vision.messages
+          if (vision.described || vision.failed) console.log(`[vision] model=${this.model.id} vision=${vision.decision?.vision} source=${vision.decision?.source} described=${vision.described} failed=${vision.failed} dropped=${vision.dropped}`)
+        } catch (err) {
+          console.error(`[agent-runtime] vision policy failed (agent ${this.agentId}): ${errorClass(err)}`)
+        }
+        let gated = viewed
+        if (viewed.some(m => (m as { role?: string; toolName?: unknown }).role === 'toolResult' && typeof (m as { toolName?: unknown }).toolName === 'string' && ((m as { toolName: string }).toolName).startsWith('mcp_'))) {
+          gated = withholdLocalOnlyMcpOutput(viewed, targetLocal)
         }
         // http_400 incident 2026-11-12: remember the structure of the window
         // that leaves the process, so a provider rejection can be logged and
@@ -1785,7 +1888,7 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
         // Mid-stream error — surface error to the user, then signal agent_end
         // Class only: a provider error body can quote the prompt (= a
         // dictation); its message and stack stay out of the log (review K0-K2-3 #2).
-        console.error(`Agent prompt error (mid-stream, session ${sessionId}): ${errorClass(err)}`)
+        console.error(`Agent prompt error (mid-stream, session ${sessionId}): ${providerErrorClass(err)}`)
         midStreamError = err
         eventQueue.push({ type: 'agent_end', messages: [] })
       }
@@ -1805,6 +1908,10 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
     let toolCalls = 0
     let errorChunks = 0
     let corruptedContext = false
+    // The run ended in a terminal safety refusal (a refusal error chunk, or a
+    // thrown refusal): an armed in-flight steer rode in the refused request
+    // and settles `refused` instead of `not_sent` (review R2, blocker 1).
+    let refusedRun = false
     // Provider output that maps to no chunk (tool-call argument deltas, block
     // boundaries) is still proof the stream is alive. Tell the stall watchdog
     // of this session, throttled (plan 2026-10-09-provider-silence).
@@ -1823,9 +1930,12 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
             if (chunk.type === 'thinking') thinkingChars += chunk.thinking?.length ?? 0
             if (chunk.type === 'tool_call_start') toolCalls++
             if (chunk.type === 'error') {
+              if (chunk.safetyRefusal === true) refusedRun = true
               // Suppress the raw provider corruption error (ugly, and we emit a
               // friendly recovery notice after auto-clearing below).
-              if (isCorruptedContextError(chunk.rawError ?? chunk.error)) {
+              // A safety refusal is never a corrupted context, even when its
+              // free explanation names `tool_use_id` (review 2026-11-22).
+              if (chunk.safetyRefusal !== true && isCorruptedContextError(chunk.rawError ?? chunk.error)) {
                 corruptedContext = true
                 continue
               }
@@ -1877,7 +1987,9 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
           console.warn(`[agent-runtime] Could not drop an undelivered steer: ${errorClass(err)}`)
         }
       }
-      this.steerSlot.runEnded()
+      const thrownRefusal = [preStreamError, midStreamError]
+        .some(err => err !== null && err !== undefined && providerErrorClass(err) === 'safety_refusal')
+      this.steerSlot.runEnded({ refused: refusedRun || thrownRefusal })
       // Normally settled once `done` is set; after a watchdog abort it may
       // never settle (that's the failure mode we're guarding against), so
       // never await it unbounded.
@@ -1932,11 +2044,22 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
     // Surface mid-stream errors (e.g. context window exceeded after tool calls)
     if (midStreamError) {
       const errMsg = (midStreamError instanceof Error ? midStreamError.message : String(midStreamError)) || 'Unknown error'
-      console.error(`Agent mid-stream error surfaced to user (session ${sessionId}): ${errorClass(midStreamError)}`)
-      if (isCorruptedContextError(midStreamError)) corruptedContext = true
-      yield withRawError({ type: 'error' as const, error: publicProviderError(errMsg) }, errMsg)
+      const midStreamClass = providerErrorClass(midStreamError)
+      const midStreamRefusal = midStreamClass === 'safety_refusal'
+      console.error(`Agent mid-stream error surfaced to user (session ${sessionId}): ${midStreamClass}`)
+      if (!midStreamRefusal && isCorruptedContextError(midStreamError)) corruptedContext = true
+      yield withRawError<ResponseChunk>(midStreamRefusal
+        ? { type: 'error', error: SAFETY_REFUSAL_NOTICE, safetyRefusal: true, errorClass: midStreamClass }
+        : { type: 'error', error: publicErrorForClass(midStreamClass), errorClass: midStreamClass }, errMsg)
     }
-    if (preStreamError && isCorruptedContextError(preStreamError)) corruptedContext = true
+    // Classified once, before any fallback decision (review 2026-11-22,
+    // blocker 1): a refusal is a verdict on the request; sending it again to
+    // a fallback provider only produces another flagged request.
+    // Structured first (status, error name/code), text second — decided once
+    // here and handed to the runner (review R2, blocker 2).
+    const preStreamClass = preStreamError !== null && preStreamError !== undefined ? providerErrorClass(preStreamError) : null
+    const preStreamRefusal = preStreamClass === 'safety_refusal'
+    if (preStreamError && !preStreamRefusal && isCorruptedContextError(preStreamError)) corruptedContext = true
 
     // Self-heal a poisoned context: a dangling tool_use/tool_result pair wedges
     // EVERY provider on EVERY subsequent turn. Clear the in-memory history so
@@ -1984,7 +2107,9 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
       // Surface an honest, non-destructive notice — do NOT force-clear the
       // live run (that caused "listener invoked outside active run",
       // incident 2026-07-20). The running turn finishes on its own.
-      if (isAgentBusyError(preStreamError)) {
+      // A refusal is settled before the busy branch (review R2, blocker 3):
+      // the busy notice is for the typed internal state only.
+      if (!preStreamRefusal && isAgentBusyError(preStreamError)) {
         console.warn(`[agent-runtime] prompt() rejected as busy (session ${sessionId}) — a previous turn is still running; asking user to retry`)
         yield withRawError({ type: 'error' as const, error: PREVIOUS_RUN_BUSY_NOTICE }, PREVIOUS_RUN_BUSY_NOTICE)
         yield { type: 'done' as const }
@@ -1992,10 +2117,11 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
       }
 
       const canRetry = !isRetry
+        && !preStreamRefusal
         && this.providerManager
         && this.providerManager.getOperatingMode() === 'normal'
         && this.providerManager.getFallbackProvider() !== null
-        && isRetryablePreStreamError(preStreamError)
+        && isRetryablePreStreamError(preStreamError, preStreamClass ?? undefined)
 
       if (canRetry) {
         console.warn(`[AgentRuntime] Pre-stream error detected (session ${sessionId}), swapping to fallback provider: ${errorClass(preStreamError)}`)
@@ -2026,9 +2152,12 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
       // provider echo of the prompt, review K0-K2-3 #2). The client gets a
       // fixed text plus class; the raw message stays in `rawError` for the
       // runner's retry/auth classifiers (review K0-K2-4 #2).
-      console.error(`Agent prompt error (pre-stream, session ${sessionId}${isRetry ? ', after fallback' : ''}): ${errorClass(preStreamError)}`)
+      const cls = preStreamClass ?? 'error'
+      console.error(`Agent prompt error (pre-stream, session ${sessionId}${isRetry ? ', after fallback' : ''}): ${cls}`)
       const preStreamMessage = (preStreamError as Error).message ?? String(preStreamError)
-      yield withRawError({ type: 'error' as const, error: publicProviderError(preStreamMessage) }, preStreamMessage)
+      yield withRawError<ResponseChunk>(preStreamRefusal
+        ? { type: 'error', error: SAFETY_REFUSAL_NOTICE, safetyRefusal: true, errorClass: cls }
+        : { type: 'error', error: publicErrorForClass(cls), errorClass: cls }, preStreamMessage)
       yield { type: 'done' as const }
     }
   }
@@ -2088,8 +2217,10 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
             // Class only (review K0-K2-4 #2): the provider message can echo
             // the prompt and this column is kept for months.
             error: (assistantMsg as { errorMessage?: string }).errorMessage
-              ? errorTextClass((assistantMsg as { errorMessage?: string }).errorMessage)
-              : ((assistantMsg as { stopReason?: string }).stopReason === 'error' ? 'Unknown model error' : null),
+              ? errorTextClass((assistantMsg as { errorMessage?: string }).errorMessage, assistantMsg.rawStopReason)
+              : ((assistantMsg as { stopReason?: string }).stopReason === 'error'
+                  ? (isSafetyRefusal(null, assistantMsg.rawStopReason) ? 'safety_refusal' : 'Unknown model error')
+                  : null),
           })
           this.requestProbe?.commit(usageId)
           // SPEC 11.5: one line per turn so a cache regression is visible in
@@ -2110,10 +2241,12 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
           // silence (incident 2026-07-20, overnight empty turns).
           // Fork version kept: it is a superset of upstream's stopReason-only
           // check (also catches errorMessage-without-stopReason) and logs.
-          const failure = assistantMsg as { stopReason?: string; errorMessage?: string }
+          const failure = assistantMsg as { stopReason?: string; errorMessage?: string; rawStopReason?: string }
           if (failure.errorMessage || failure.stopReason === 'error') {
             const errText = failure.errorMessage ?? 'Unknown model error'
-            console.error(`[agent-runtime] Assistant message carries error (stopReason=${failure.stopReason ?? 'n/a'}, session ${sessionId}): ${errorTextClass(errText)}`)
+            const failureClass = errorTextClass(errText, failure.rawStopReason)
+            const safetyRefusal = failureClass === 'safety_refusal'
+            console.error(`[agent-runtime] Assistant message carries error (stopReason=${failure.stopReason ?? 'n/a'}, session ${sessionId}): ${failureClass}`)
             // Merge note: the TurnRunner's retry classifier
             // (isRetryableTurnError, upstream 0.27.0) needs the untouched
             // provider message; it gets it from the in-process `rawError`.
@@ -2122,18 +2255,25 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
             // provider message can echo the prompt (review K0-K2-4 #2).
             // Review 2 / B: the MCP privacy gate's own fixed sentence (no remote
             // text) is shown as is, so the user learns why nothing was sent.
-            const publicError = errText === MCP_PRIVATE_CONTEXT_ERROR ? MCP_PRIVATE_CONTEXT_ERROR : publicProviderError(errText)
+            const publicError = errText === MCP_PRIVATE_CONTEXT_ERROR ? MCP_PRIVATE_CONTEXT_ERROR : publicProviderError(errText, failure.rawStopReason)
             // http_400 incident 2026-11-12: a 4xx rejection gets a secret-free
             // structural record (status, provider error type, path, fixed
             // phrases, hash, sent window) in the log and on the error chunk,
             // which the runner persists with the turn_error row.
-            const diagnostic = providerErrorDiagnostic(errText)
+            const diagnostic = safetyRefusal ? null : providerErrorDiagnostic(errText)
             if (diagnostic) {
               const window = this.lastSentStructure
               if (typeof window === 'string') diagnostic.window = window
               console.error(`[agent-runtime] Provider rejected the request (session ${sessionId}): ${formatProviderErrorDiagnostic(diagnostic)}`)
             }
-            chunks.push(withRawError<ResponseChunk>({ type: 'error', error: publicError, text: `Modellfehler: ${publicError}`, ...(diagnostic ? { diagnostic } : {}) }, errText))
+            chunks.push(withRawError<ResponseChunk>({
+              type: 'error',
+              error: publicError,
+              text: `Modellfehler: ${publicError}`,
+              ...(diagnostic ? { diagnostic } : {}),
+              ...(safetyRefusal ? { safetyRefusal: true } : {}),
+              ...(errText === MCP_PRIVATE_CONTEXT_ERROR ? {} : { errorClass: failureClass }),
+            }, errText))
           }
         }
         break
@@ -2168,7 +2308,9 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
           sessionId,
           toolName: event.toolName,
           input: JSON.stringify(args),
-          output: JSON.stringify(event.result ?? {}),
+          // Image blocks (read_file on a picture) are not stored: only the
+          // live context carries the base64 data.
+          output: JSON.stringify(stripImageData(event.result ?? {})),
           durationMs,
           // Strand statistics: the chat path used to log every tool call as
           // `success` (no status passed → token-logger default) although the
@@ -2181,7 +2323,7 @@ class PiAgentRuntime implements AgentRuntimeBoundary, AgentRuntimePiAgentAccess 
           type: 'tool_call_end',
           toolName: event.toolName,
           toolCallId: event.toolCallId,
-          toolResult: event.result,
+          toolResult: stripImageData(event.result),
           toolIsError: isError,
         })
         break

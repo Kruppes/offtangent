@@ -46,6 +46,15 @@ describe('effective sidebar mode', () => {
     expect(effectiveSidebarMode('hidden', 1024)).toBe('hidden')
     expect(effectiveSidebarMode('hidden', 1440)).toBe('hidden')
   })
+  it('folds the labelled navigation to the icon rail while a strand is open', () => {
+    expect(effectiveSidebarMode('full', 2322, true)).toBe('rail')
+    expect(effectiveSidebarMode('full', 1440, true)).toBe('rail')
+    expect(effectiveSidebarMode('full', 2322, false)).toBe('full')
+    expect(effectiveSidebarMode('hidden', 2322, true)).toBe('hidden')
+    expect(effectiveSidebarMode('full', 390, true)).toBe('hidden')
+    // Large desktop: rail only, no list column, so the history keeps >= 75 %.
+    expect((2322 - SIDEBAR_WIDTH[effectiveSidebarMode('full', 2322, true)]) / 2322).toBeGreaterThanOrEqual(0.75)
+  })
   it('keeps the reading column (31rem + padding) next to list at 1024 px', () => {
     const conversation = 1024 - SIDEBAR_WIDTH[effectiveSidebarMode('full', 1024)] - LIST_WIDTH
     expect(conversation).toBeGreaterThanOrEqual(31 * 16 + 48)

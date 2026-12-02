@@ -38,7 +38,31 @@
 import type { PushDevice, PushDeviceRegistry } from './device-registry.js'
 import type { FcmClient, FcmSendResult } from './fcm-client.js'
 
-export type PushKind = 'turn_done' | 'task_done' | 'question' | 'error' | 'feed_item'
+export type PushKind =
+  | 'turn_done'
+  | 'task_done'
+  | 'question'
+  | 'error'
+  | 'feed_item'
+  | 'mail_approval'
+  | 'mail_approval_resolved'
+
+/**
+ * A doorbell about an outgoing email that waits for (or just got) a decision.
+ * Carries the send log id and nothing else of the mail: no subject, no
+ * recipients, no body. `status` is only set on the resolved variant.
+ */
+export interface MailApprovalDoorbellTarget {
+  approvalId: string
+  status?: 'approved' | 'rejected' | 'sent' | 'failed'
+}
+
+/**
+ * First app version that knows the mail approval doorbells. Older apps would
+ * render the unknown kind as a raw label and try to fetch a strand that does
+ * not exist, so these doorbells skip their devices entirely.
+ */
+export const MAIL_APPROVAL_MIN_APP_VERSION = '0.41.0'
 
 /**
  * A doorbell for a feed item that has no strand (boards, plan 2026-09-25).
@@ -75,6 +99,13 @@ export interface PushDoorbell {
   sentAt?: string
   /** Set for a strandless feed doorbell; see {@link FeedDoorbellTarget}. */
   feed?: FeedDoorbellTarget
+  /** Set for the two mail approval kinds; see {@link MailApprovalDoorbellTarget}. */
+  mailApproval?: MailApprovalDoorbellTarget
+  /**
+   * Devices whose registered app version is older than this (or unknown) are
+   * skipped. Only the mail approval doorbells set it.
+   */
+  minAppVersion?: string
 }
 
 /**
@@ -198,7 +229,9 @@ export class PushSender {
       delivered: 0, failed: 0, disabled: 0, coalesced: false, suppressed: false, messageNames: [],
     }
 
+    const minAppVersion = doorbell.minAppVersion
     const devices = this.registry.activeForUser(doorbell.userId)
+      .filter(device => !minAppVersion || isAppVersionAtLeast(device.appVersion, minAppVersion))
     if (devices.length === 0) return empty
     if (!this.client.isConfigured()) {
       if (!this.warnedUnconfigured) {
@@ -251,6 +284,9 @@ export class PushSender {
 
   private isSuppressedByPresence(doorbell: PushDoorbell): boolean {
     if (this.presencePolicy === 'off') return false
+    // Withdrawing a notification is never noise: a dropped resolution would
+    // leave a stale "waiting for approval" on the phone.
+    if (doorbell.kind === 'mail_approval_resolved') return false
     if (this.presencePolicy === 'turn' && doorbell.kind !== 'turn_done') return false
     try {
       return this.isClientOnline(doorbell.userId)
@@ -261,6 +297,10 @@ export class PushSender {
   }
 
   private coalesceKey(doorbell: PushDoorbell): string {
+    // The request and the resolution of one mail approval share the FCM
+    // collapse key (an offline phone only needs the newer one), but a reject
+    // within ten seconds must not be swallowed by the request's window.
+    if (doorbell.mailApproval) return `${doorbell.userId}:${doorbell.kind}:${doorbell.mailApproval.approvalId}`
     return `${doorbell.userId}:${collapseKeyFor(doorbell)}`
   }
 
@@ -301,7 +341,31 @@ export class PushSender {
 
 /** `question` and `error` wake the device now; the rest can wait for the next window. */
 export function priorityFor(kind: PushKind): 'high' | 'normal' {
-  return kind === 'question' || kind === 'error' ? 'high' : 'normal'
+  // A mail waiting for approval is a question to the user. Its resolution
+  // only removes a notification, and Android throttles high priority
+  // messages that do not end in a visible notification, so it stays normal.
+  return kind === 'question' || kind === 'error' || kind === 'mail_approval' ? 'high' : 'normal'
+}
+
+/**
+ * Compares the leading `major.minor.patch` of two version names; suffixes
+ * such as `-debug` are ignored. An unknown or unparseable device version is
+ * treated as too old: the safe answer for a doorbell an old app cannot read.
+ */
+export function isAppVersionAtLeast(version: string | null | undefined, minimum: string): boolean {
+  const have = parseVersion(version)
+  const need = parseVersion(minimum)
+  if (!have || !need) return false
+  for (let i = 0; i < 3; i += 1) {
+    if (have[i] !== need[i]) return have[i] > need[i]
+  }
+  return true
+}
+
+function parseVersion(raw: string | null | undefined): [number, number, number] | null {
+  const match = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(raw ?? '')
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)]
 }
 
 /**
@@ -318,6 +382,7 @@ export function priorityFor(kind: PushKind): 'high' | 'normal' {
  * different boards updating in the same window both stay visible.
  */
 function collapseKeyFor(doorbell: PushDoorbell): string {
+  if (doorbell.mailApproval) return `mail-approval:${doorbell.mailApproval.approvalId}`
   if (doorbell.strandId) return doorbell.strandId
   if (doorbell.feed) return `feed:${doorbell.feed.boardKey ?? doorbell.feed.feedItemId}`
   return 'feed'
@@ -330,6 +395,23 @@ export function buildPayload(doorbell: PushDoorbell, sentAt: string, previewChar
   // board behind it) instead, and reports the FEED kind so the app can route
   // on one field. `strandId`/`sessionId` are absent rather than empty,
   // because an empty strand id is a deep link into nothing.
+  // A mail approval doorbell names the send log entry and nothing else of
+  // the mail. The labels come from {@link defaultBody} / the trigger, never
+  // from the entry, and `preview` is not even looked at.
+  if (doorbell.mailApproval) {
+    const data: Record<string, string> = {
+      type: doorbell.kind,
+      kind: doorbell.kind,
+      approvalId: doorbell.mailApproval.approvalId,
+      agentId: doorbell.agentId,
+      persona: doorbell.agentId,
+      title,
+      body,
+      sentAt,
+    }
+    if (doorbell.mailApproval.status) data.status = doorbell.mailApproval.status
+    return data
+  }
   if (doorbell.feed) {
     const data: Record<string, string> = {
       type: 'feed_item',
@@ -397,6 +479,8 @@ function defaultBody(kind: PushKind): string {
     case 'question': return 'A background task is waiting for you'
     case 'error': return 'Something went wrong'
     case 'feed_item': return 'There is something new in your feed'
+    case 'mail_approval': return 'An email is waiting for your approval'
+    case 'mail_approval_resolved': return 'An email approval was decided'
   }
 }
 

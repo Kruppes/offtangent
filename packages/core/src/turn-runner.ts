@@ -12,7 +12,8 @@ import type {
   TurnStreamChunk,
 } from './agent-runtime-types.js'
 import { buildTurnErrorMetadata, formatTurnErrorContent } from './turn-error.js'
-import { errorClass, errorTextClass, formatProviderErrorDiagnostic, publicProviderError } from './log-safe-error.js'
+import { errorClass, errorTextClass, formatProviderErrorDiagnostic, providerErrorClass, publicErrorForClass, publicProviderError, SAFETY_REFUSAL_NOTICE } from './log-safe-error.js'
+import type { LogSafeErrorClass } from './log-safe-error.js'
 import type { ProviderErrorDiagnostic } from './log-safe-error.js'
 import { newTurnRetryActionId } from './turn-retry-action.js'
 import { sealText } from './secret-boundary.js'
@@ -55,7 +56,7 @@ import type { TurnRuntimeOverrides } from './turn-overrides.js'
 import { hasTurnRuntimeOverrides } from './turn-overrides.js'
 import { recordStrandTurnStart, recordStrandTurnFirstToken, recordStrandTurnEnd } from './strand-turns.js'
 import type { StrandTurnTrigger, StrandTurnInputMode } from './strand-turns.js'
-import { markUserMessageSteerState, type SteerOffer, type SteerOfferOptions, type SteerRejectReason } from './steer.js'
+import { markUserMessageSteerState, type SteerOffer, type SteerOfferOptions, type SteerRejectReason, type SteerSettlement } from './steer.js'
 import { collectUnansweredImages, markImagesSettled, mergeUploads } from './unanswered-attachments.js'
 
 /**
@@ -225,8 +226,14 @@ export interface StartTurnInput {
    *
    * Separate from {@link StartTurnInput.sessionId}, which is where the turn's
    * rows are persisted: threading the persistence id into the agent would
-   * silently switch every existing caller (Telegram, companion) onto the
-   * explicit path and disable topic-shift detection for them.
+   * silently switch every caller onto the explicit path and disable the
+   * agent's topic-shift detection for them. Telegram passes it since the
+   * strand turn chains (2026-11-22) and resolves the strand itself before
+   * the turn; the retry button (`turn-retry-action`) still omits it.
+   *
+   * Also selects the execution chain: with it the turn waits only for its own
+   * strand (plus persona barriers), without it the turn is a barrier for the
+   * whole persona (see {@link TurnRunner.startTurn}).
    */
   explicitSessionId?: string
   /** One-shot model selection; it outranks the strand pin and is not persisted. */
@@ -386,6 +393,22 @@ interface TurnState {
   sessionId: string
   /** Fork multi-persona: persona attribution for persisted rows. */
   agentId: string
+  /**
+   * True when the turn named its strand (`explicitSessionId`) and therefore
+   * runs in the execution chain of that strand. False: persona-wide barrier
+   * (callers that leave the session to the agent: scheduled turns, a legacy
+   * web client without a bound thread, also its steer placeholders), see
+   * {@link TurnRunner.personaChainKey}.
+   */
+  strandChain: boolean
+  /**
+   * The strand the turn is queued and counted in: `explicitSessionId` when
+   * the turn named one, else its persistence `sessionId`. The ONE id the
+   * execution chain, the started/queued decision and the steer routing all
+   * use, so they cannot disagree when a caller passes two different ids
+   * (review 2026-11-22, finding 6).
+   */
+  strandId: string
   /** Channel of the turn (`web`, `android`, `telegram`, ...), for telemetry. */
   source: string
   startedAt: number
@@ -430,6 +453,19 @@ function doneChunk(finalMessage: TurnState['finalMessage']): ResponseChunk {
  * the attempt is run so the transcript rows of a doomed attempt are dropped
  * before the next one starts.
  */
+/**
+ * Credential rejection, structured class first (review R2, blocker 2): a
+ * runtime class `auth` (HTTP 401/403) is one; refusal, overflow and the
+ * transient classes are never one, whatever their text quotes. Only a generic
+ * class falls back to the text markers (`invalid_token`, `token expired`).
+ */
+function isAuthClassifiedFailure(error: string, cls: LogSafeErrorClass): boolean {
+  if (cls === 'auth') return true
+  if (cls === 'safety_refusal' || cls === 'context_overflow' || cls === 'rate_limited' || cls === 'network'
+    || cls === 'timeout' || /^http_5\d\d$/.test(cls)) return false
+  return isAuthError(error)
+}
+
 type AttemptResult =
   | { status: 'completed' }
   | { status: 'aborted' }
@@ -448,6 +484,10 @@ type AttemptResult =
     authRetry?: boolean
     /** Secret-free structure of a provider 4xx rejection, persisted with the error row. */
     diagnostic?: ProviderErrorDiagnostic
+    /** A provider safety filter declined the request: never retried, own cause. */
+    refusal?: boolean
+    /** Log-safe class decided at the runtime boundary (structured first), or by the runner for its own errors. */
+    cls: LogSafeErrorClass
   }
 
 const DEFAULT_WATCHDOG_INTERVAL_MS = 5_000
@@ -550,16 +590,23 @@ export class TurnRunner {
   private readonly subscribers = new Map<string, Set<TurnSubscriber>>()
   /** Turns that are queued or streaming, per user. */
   private readonly liveTurns = new Map<string, Set<TurnState>>()
-  /** Most recently finished turn per user, kept for the retention window. */
-  private readonly recentTurns = new Map<string, TurnState>()
   /**
-   * Serializes turns per user AND persona so the chunk streams of one persona
-   * never interleave. Keyed per persona since 2026-09-19 (plan Fix 2a): the
-   * state a turn mutates is the persona's AgentRuntime, and AgentCore's queue
-   * is per persona too, so a long turn of `coder` must not hold up `main`
-   * (incident 2026-09-18: a capture answer waited 20 min). Turns of the SAME
-   * persona still run strictly one after another; the global fan-out is capped
-   * by AgentCore's TurnSemaphore.
+   * Most recently finished turn per user AND strand (persona + session),
+   * kept for the retention window. Per strand since 2026-11-22: parallel
+   * strands each have their own last turn a reconnect must be able to see.
+   */
+  private readonly recentTurns = new Map<string, Map<string, TurnState>>()
+  /**
+   * Serializes turns per user, persona AND strand so the turns of one strand
+   * never interleave. Keyed per persona since 2026-09-19 (plan Fix 2a), per
+   * strand since 2026-11-22: the state a turn mutates is the strand's
+   * AgentRuntime, and AgentCore's queue is per strand too (5c9cc1c6). A
+   * persona-wide chain here re-serialized every strand of a persona behind
+   * one FIFO, including a head that waited for task injections of its own
+   * strand (incident 2026-11-22: waits up to 52 min). Turns of the SAME strand
+   * still run strictly one after another; a turn without a strand id falls
+   * back to the persona-wide chain. The global fan-out is capped by
+   * AgentCore's TurnSemaphore.
    */
   private readonly queues = new Map<string, Promise<void>>()
   /** S1-D: messageIds already requeued by {@link recoverUndeliveredSteers} in this process (guards a failed `steerRecovered` write). */
@@ -600,8 +647,10 @@ export class TurnRunner {
     }
     set.add(subscriber)
 
-    const replayTarget = this.getReplayableTurn(key)
-    if (replayTarget) {
+    // One replay per strand (review 2026-11-22, finding 1): parallel strands
+    // of the user each replay their own turn, one after the other; every
+    // event carries its sessionId, so a client routes each to its strand.
+    for (const replayTarget of this.getReplayableTurns(key)) {
       for (const event of replayTarget.buffer) {
         try {
           subscriber({ ...event, replay: true })
@@ -739,12 +788,88 @@ export class TurnRunner {
   }
 
   /**
+   * Execution chain of a turn (incident 2026-11-22). A turn that names its
+   * strand (`explicitSessionId`: web chat, voice capture, answers, forks)
+   * joins the chain of exactly that strand, so parallel strands of one persona
+   * run side by side while one strand stays strictly serial.
+   *
+   * A turn WITHOUT an explicit strand (callers that leave the session to the
+   * agent, e.g. scheduled or system-triggered turns) lets the
+   * agent resolve its session inside the turn; it may land on any strand of
+   * the persona. It therefore joins the persona-wide chain as a barrier: it
+   * waits for every live chain of the persona, and every strand turn started
+   * while it is pending waits for it. Before the fix every turn behaved this
+   * way.
+   */
+  private static personaChainKey(key: string, agentId: string): string {
+    return `${key}\u0000${agentId}`
+  }
+
+  private static strandChainKey(key: string, agentId: string, sessionId: string): string {
+    return `${key}\u0000${agentId}\u0000${sessionId}`
+  }
+
+  /** Every pending chain of a persona (strand chains and the barrier). */
+  private pendingChainsOfPersona(key: string, agentId: string): Promise<void>[] {
+    const personaKey = TurnRunner.personaChainKey(key, agentId)
+    const prefix = `${personaKey}\u0000`
+    const chains: Promise<void>[] = []
+    for (const [queueKey, chain] of this.queues) {
+      if (queueKey === personaKey || queueKey.startsWith(prefix)) chains.push(chain)
+    }
+    return chains
+  }
+
+  /**
+   * Live turns a new turn of this persona would wait for, mirroring the
+   * chain rule in {@link startTurn}: with an explicit strand, the turns of
+   * that strand plus pending persona-wide barriers; without, every live turn
+   * of the persona.
+   */
+  private liveTurnsAhead(key: string, agentId: string, input: Pick<StartTurnInput, 'sessionId' | 'explicitSessionId'>): TurnState[] {
+    const explicit = !!input.explicitSessionId
+    const strandId = TurnRunner.strandOf(input)
+    return [...(this.liveTurns.get(key) ?? [])].filter(t => !t.ended && t.agentId === agentId
+      && (!explicit || t.strandId === strandId || !t.strandChain))
+  }
+
+  /**
+   * A queued persona-wide barrier turn other than `except`. A steer
+   * placeholder without strand chain counts as well, settled or not: should
+   * its steer not be delivered, it runs as a barrier in the place it
+   * reserved, so a later steer must not overtake it either. Once its steer is
+   * delivered the placeholder is dropped and steers are offered again
+   * (review 2026-11-22 round 2, finding A).
+   */
+  private pendingBarrierOfPersona(key: string, agentId: string, except: TurnState): boolean {
+    return [...(this.liveTurns.get(key) ?? [])].some(t => t !== except && !t.ended && t.agentId === agentId
+      && !t.strandChain)
+  }
+
+  /** Live (queued or running) turns of ONE strand of a persona. */
+  private liveTurnsOfStrand(key: string, agentId: string, strandId: string): TurnState[] {
+    return [...(this.liveTurns.get(key) ?? [])].filter(t => !t.ended && t.agentId === agentId && t.strandId === strandId)
+  }
+
+  /**
    * Start a turn. Returns immediately — the turn runs in the background and
    * reports exclusively through subscribers. Concurrent starts for the same
    * user are queued so their streams stay ordered.
    */
   startTurn(input: StartTurnInput): TurnInfo {
     return this.enqueueTurn(input, null)
+  }
+
+  /**
+   * The strand a turn is chained and counted in (see {@link TurnState.strandId}).
+   * A turn names its strand with `explicitSessionId`; its rows go to
+   * `sessionId`. Every current caller passes the same id; should one differ,
+   * the named strand wins for the chain AND for the queue/steer decisions,
+   * so the started/queued answer always matches the chain the turn joins
+   * (review 2026-11-22, finding 6).
+   */
+  private static strandOf(input: Pick<StartTurnInput, 'sessionId' | 'explicitSessionId'>): string {
+    return input.explicitSessionId || input.sessionId
   }
 
   /**
@@ -793,6 +918,8 @@ export class TurnRunner {
       userId: input.userId,
       sessionId: input.sessionId,
       agentId: input.agentId ?? 'main',
+      strandChain: !!input.explicitSessionId,
+      strandId: TurnRunner.strandOf(input),
       source: input.source ?? 'web',
       startedAt: Date.now(),
       buffer: [],
@@ -812,29 +939,67 @@ export class TurnRunner {
     turns.add(turn)
 
     // Subscriptions stay keyed per user (`key`); only the execution chain is
-    // per user+persona, so two personas of one user run side by side.
-    const queueKey = `${key}\u0000${turn.agentId}`
-    const previous = this.queues.get(queueKey) ?? Promise.resolve()
+    // per user+persona+strand, so two strands (or personas) of one user run
+    // side by side and a strand waits only for its own earlier turns.
+    const explicit = input.explicitSessionId
+    const personaKey = TurnRunner.personaChainKey(key, turn.agentId)
+    const queueKey = explicit ? TurnRunner.strandChainKey(key, turn.agentId, explicit) : personaKey
+    const swallow = (p: Promise<void>): Promise<void> => p.catch(() => undefined)
+    const prior = this.queues.get(queueKey)
+    const previous: Promise<unknown> = explicit
+      // Own strand first, plus a pending persona-wide barrier (legacy turn).
+      ? Promise.all([prior, this.queues.get(personaKey)].filter((p): p is Promise<void> => !!p).map(swallow))
+      // Barrier: wait for every live chain of the persona.
+      : Promise.all(this.pendingChainsOfPersona(key, turn.agentId).map(swallow))
     if (gate) {
       void gate.then((delivered) => {
         if (delivered) this.dropPlaceholder(turn)
         else turn.steerPlaceholder = false
       }, () => { turn.steerPlaceholder = false })
     }
-    const run = previous
-      .catch(() => undefined)
-      .then(async () => {
-        if (gate && await gate.catch(() => false)) return
+    // A stopped steer placeholder never runs (runTurn ends an aborted turn at
+    // once), so its stop releases it right away: neither the persona chain
+    // ahead nor an agent promise that never settles may keep it alive as a
+    // barrier (review 2026-11-22 round 3, deploy condition).
+    const waited: Promise<boolean> = previous.catch(() => undefined).then(() => gate ? gate.catch(() => false) : false)
+    const signal = turn.abortController.signal
+    const run = (gate ? Promise.race([waited, new Promise<boolean>((resolve) => {
+      if (signal.aborted) resolve(false)
+      else signal.addEventListener('abort', () => resolve(false), { once: true })
+    })]) : waited)
+      .then(async (delivered) => {
+        if (delivered || turn.ended) return
         return this.runTurn(turn, input)
       })
       .catch((err) => {
         console.error(`[turn-runner] turn failed unexpectedly: ${errorClass(err)}`)
+        // A throw outside runTurn's own exits (a callback such as onTurnStart,
+        // a persistence error) skipped finishTurn: the turn would stay live
+        // for ever, blocking queue/steer decisions and the replay of its
+        // strand (review 2026-11-22, finding 5). End it like a failed turn.
+        if (!turn.ended) {
+          try {
+            this.emitChunk(turn, { type: 'done' })
+          } catch { /* subscribers must not keep the turn alive */ }
+          try {
+            this.finishTurn(turn)
+          } catch (finishErr) {
+            console.error(`[turn-runner] could not finish the failed turn: ${errorClass(finishErr)}`)
+          }
+        }
       })
-    this.queues.set(queueKey, run)
+    // A stopped placeholder drops only ITSELF from its chain: the entry it
+    // leaves still waits for the entry it queued behind, so no later turn of
+    // the same strand (or behind the same persona barrier) starts before that
+    // predecessor has ended. Never the gate (review 2026-11-22 round 4).
+    const entry: Promise<void> = gate && prior
+      ? Promise.all([swallow(prior), run]).then(() => undefined)
+      : run
+    this.queues.set(queueKey, entry)
     // Drop the drained chain so the map does not keep one entry per user that
     // ever chatted. A start that already read this promise stays chained to it.
-    void run.then(() => {
-      if (this.queues.get(queueKey) === run) this.queues.delete(queueKey)
+    void entry.then(() => {
+      if (this.queues.get(queueKey) === entry) this.queues.delete(queueKey)
     })
 
     return toInfo(turn)
@@ -866,7 +1031,9 @@ export class TurnRunner {
       input = { ...input, attachments: mergeUploads(held.input.attachments, input.attachments) }
     }
 
-    const live = [...(this.liveTurns.get(key) ?? [])].filter(t => !t.ended && t.agentId === agentId)
+    // Per strand: a turn of a parallel strand neither holds this message nor
+    // makes it "queued" (it does not wait for that turn any more).
+    const live = this.liveTurnsAhead(key, agentId, input)
     if (live.length === 0 && this.shouldHold(input)) {
       const holdInput = input
       const messageIds = [...heldMessageIds, ...(input.messageId != null ? [input.messageId] : [])]
@@ -932,7 +1099,7 @@ export class TurnRunner {
     const { messageId = null, ...rawStartInput } = input
     const key = rawStartInput.agentUserId ?? String(rawStartInput.userId)
     const agentId = rawStartInput.agentId ?? 'main'
-    const live = [...(this.liveTurns.get(key) ?? [])].filter(t => !t.ended && t.agentId === agentId)
+    const live = this.liveTurnsAhead(key, agentId, rawStartInput)
     if (live.length === 0) {
       const { input: withCarried, carriedMessageIds } = this.withUnansweredImages(rawStartInput, messageId)
       const turn = this.startTurn(withCarried)
@@ -994,6 +1161,7 @@ export class TurnRunner {
             AND json_valid(m.metadata)
             AND json_extract(m.metadata, '$.steer') = 1
             AND COALESCE(json_extract(m.metadata, '$.steerDelivered'), 0) != 1
+            AND COALESCE(json_extract(m.metadata, '$.steerRefused'), 0) != 1
           ORDER BY m.timestamp, m.id`,
       ).all() as typeof rows
     } catch (err) {
@@ -1017,6 +1185,10 @@ export class TurnRunner {
         text: row.content,
         source: row.source ?? 'web',
         agentId: row.agent_id ?? 'main',
+        // The row names its strand: the recovered turn joins that strand's
+        // chain instead of becoming a persona-wide barrier that holds up
+        // every parallel strand (review 2026-11-22, finding 4).
+        ...(row.session_id ? { explicitSessionId: row.session_id } : {}),
       })
       count++
     }
@@ -1040,15 +1212,28 @@ export class TurnRunner {
     source?: string
     messageId?: number | null
     preformatted?: boolean
-  }): { accepted: true; turnId: string; settled: Promise<boolean> } | { accepted: false; reason: SteerRejectReason } {
+  }): { accepted: true; turnId: string; settled: Promise<boolean>; outcome: Promise<SteerSettlement> } | { accepted: false; reason: SteerRejectReason } {
     const agentId = input.agentId ?? 'main'
-    const live = [...(this.liveTurns.get(input.agentUserId) ?? [])].filter(t => !t.ended && t.agentId === agentId)
+    // Only this strand's turns count: a parallel strand's running or queued
+    // turn neither takes this steer nor is overtaken by it.
+    const live = this.liveTurnsOfStrand(input.agentUserId, agentId, input.sessionId)
     const running = live.find(t => t.running) ?? null
     if (!running || running.sessionId !== input.sessionId) return { accepted: false, reason: 'no_run' }
+    // A stopped turn that still winds down takes no interjection: the message
+    // was sent after the stop and must run as its own turn behind it, never
+    // ride along in (or be swallowed by) the aborted run (review 2026-11-22
+    // round 2, systematic pass: stop x steer).
+    if (running.abortController.signal.aborted) return { accepted: false, reason: 'no_run' }
     // Another message already waits: a steer would overtake it. A steer
     // placeholder is no such message: the agent's one-per-batch slot keeps
     // the order against it (slot taken / not in a tool phase → queued behind).
     if (live.some(t => t !== running && !t.steerPlaceholder)) return { accepted: false, reason: 'turn_queued' }
+    // A persona-wide barrier (a turn without explicit strand) queued earlier
+    // runs only after this strand's running turn: a steer into that turn
+    // would overtake it (review 2026-11-22, finding 2). This includes an
+    // unsettled steer placeholder without strand chain, which becomes such a
+    // barrier when its steer falls back (round 2, finding A).
+    if (this.pendingBarrierOfPersona(input.agentUserId, agentId, running)) return { accepted: false, reason: 'turn_queued' }
     if (!input.text) return { accepted: false, reason: 'unsupported' }
     const agent = this.getAgent()
     if (!agent?.offerSteer) return { accepted: false, reason: 'unsupported' }
@@ -1061,11 +1246,18 @@ export class TurnRunner {
     // `settled` is true only once the block is part of an assembled model
     // request; the marker lets the restart recovery skip it.
     const db = this.db
-    const settled = offer.settled.then((delivered) => {
-      if (delivered) markUserMessageSteerState(db, input.messageId, { steerDelivered: true })
-      return delivered
-    }, () => false)
-    return { accepted: true, turnId: running.id, settled }
+    // A steer that rode in a request the safety filter declined is `refused`:
+    // persisted as such (distinct from "not sent"), and `settled` is true so
+    // no gate fallback, placeholder or restart recovery sends it again
+    // (review R2, blocker 1). The turn's own error row shows the notice once.
+    const outcome: Promise<SteerSettlement> = (offer.outcome ?? offer.settled.then(d => (d ? 'delivered' : 'not_sent') as SteerSettlement))
+      .then((result) => {
+        if (result === 'delivered') markUserMessageSteerState(db, input.messageId, { steerDelivered: true })
+        else if (result === 'refused') markUserMessageSteerState(db, input.messageId, { steerRefused: true })
+        return result
+      }, () => 'not_sent' as const)
+    const settled = outcome.then(result => result !== 'not_sent')
+    return { accepted: true, turnId: running.id, settled, outcome }
   }
 
   /**
@@ -1083,10 +1275,11 @@ export class TurnRunner {
 
   /**
    * Abort every queued/streaming turn of a user in EVERY session: the global
-   * emergency stop (`/kill`, Telegram `/stop`). Returns true when something
-   * was actually aborted. The visible stop button of a strand must use
-   * {@link abortTurnInSession} instead — this one also ends turns running in
-   * the user's other strands.
+   * emergency stop (web `/kill`) and web `/new`. Returns true when something
+   * was actually aborted. The visible stop button of a strand and Telegram
+   * `/stop` / `/kill` use {@link abortTurnInSession} instead — this one also
+   * ends turns running in the user's other strands, which since the strand
+   * turn chains (2026-11-22) may run in parallel.
    */
   // Consumed cross-workspace (web-backend, telegram); Fallow cannot resolve the
   // @axiom/core exports map, so it sees no caller outside this class.
@@ -1104,8 +1297,8 @@ export class TurnRunner {
    * foreign session id can never reach another user's turns. Returns true
    * when something was actually aborted.
    */
-  // Consumed cross-workspace (web-backend); Fallow cannot resolve the
-  // @axiom/core exports map.
+  // Consumed cross-workspace (web-backend, telegram); Fallow cannot resolve
+  // the @axiom/core exports map.
   // fallow-ignore-next-line unused-class-member
   abortTurnInSession(user: number | string, sessionId: string): boolean {
     if (!sessionId) return false
@@ -1147,21 +1340,34 @@ export class TurnRunner {
     return aborted
   }
 
-  private getReplayableTurn(key: string): TurnState | null {
-    const turns = this.liveTurns.get(key)
-    if (turns) {
-      for (const turn of turns) {
-        if (!turn.ended && turn.buffer.length > 0) return turn
-      }
+  private static replayStrandKey(turn: TurnState): string {
+    return `${turn.agentId}\u0000${turn.sessionId}`
+  }
+
+  /**
+   * The turns a new subscriber of `key` gets replayed, at most one per strand
+   * (persona + session), oldest first: the strand's live turn with buffered
+   * events, else its last turn finished within the retention window.
+   */
+  private getReplayableTurns(key: string): TurnState[] {
+    const byStrand = new Map<string, TurnState>()
+    for (const turn of this.liveTurns.get(key) ?? []) {
+      const strand = TurnRunner.replayStrandKey(turn)
+      if (!turn.ended && turn.buffer.length > 0 && !byStrand.has(strand)) byStrand.set(strand, turn)
     }
 
     const recent = this.recentTurns.get(key)
-    if (!recent || recent.endedAt === null) return null
-    if (Date.now() - recent.endedAt > this.completedTurnRetentionMs) {
-      this.recentTurns.delete(key)
-      return null
+    if (recent) {
+      for (const [strand, turn] of recent) {
+        if (turn.endedAt === null || Date.now() - turn.endedAt > this.completedTurnRetentionMs) {
+          recent.delete(strand)
+          continue
+        }
+        if (!byStrand.has(strand) && turn.buffer.length > 0) byStrand.set(strand, turn)
+      }
+      if (recent.size === 0) this.recentTurns.delete(key)
     }
-    return recent.buffer.length > 0 ? recent : null
+    return [...byStrand.values()].sort((a, b) => a.startedAt - b.startedAt)
   }
 
   private emit(turn: TurnState, event: UnstampedTurnEvent): void {
@@ -1202,7 +1408,12 @@ export class TurnRunner {
       turns.delete(turn)
       if (turns.size === 0) this.liveTurns.delete(turn.key)
     }
-    this.recentTurns.set(turn.key, turn)
+    let recent = this.recentTurns.get(turn.key)
+    if (!recent) {
+      recent = new Map()
+      this.recentTurns.set(turn.key, recent)
+    }
+    recent.set(TurnRunner.replayStrandKey(turn), turn)
     this.scheduleRetentionSweep(turn)
 
     if (turn.statsRecorded) {
@@ -1220,12 +1431,17 @@ export class TurnRunner {
   /**
    * Release the replay buffer once the turn is no longer replayable. Without
    * this the last turn of every user — including its tool results — would stay
-   * resident for the lifetime of the process, since {@link getReplayableTurn}
+   * resident for the lifetime of the process, since {@link getReplayableTurns}
    * only evicts on the next subscribe.
    */
   private scheduleRetentionSweep(turn: TurnState): void {
     const timer = setTimeout(() => {
-      if (this.recentTurns.get(turn.key) === turn) this.recentTurns.delete(turn.key)
+      const recent = this.recentTurns.get(turn.key)
+      const strand = TurnRunner.replayStrandKey(turn)
+      if (recent?.get(strand) === turn) {
+        recent.delete(strand)
+        if (recent.size === 0) this.recentTurns.delete(turn.key)
+      }
       turn.buffer = []
     }, this.completedTurnRetentionMs)
     timer.unref?.()
@@ -1235,7 +1451,13 @@ export class TurnRunner {
     // Paired with `onTurnEnd` in `finishTurn` before any early exit: consumers
     // use the pair as a gauge (active requests), so an unmatched end would
     // decrement someone else's turn.
-    this.onTurnStart?.(toInfo(turn))
+    // A failing observer must not take the turn down with it (review
+    // 2026-11-22, finding 5): the turn runs, the failure is logged.
+    try {
+      this.onTurnStart?.(toInfo(turn))
+    } catch (err) {
+      console.error(`[turn-runner] onTurnStart failed: ${errorClass(err)}`)
+    }
     turn.running = true
 
     if (turn.abortController.signal.aborted) {
@@ -1294,12 +1516,24 @@ export class TurnRunner {
         const retry: RetryInfo = { attempt, maxRetries: policy.maxRetries, delayMs: 0, error: result.publicError }
         console.warn(
           `[turn-runner] Provider rejected the credentials (user=${turn.userId}, session=${turn.sessionId}): `
-          + `${errorTextClass(result.error)} \u2014 credentials re-resolved, retrying once.`,
+          + `${result.cls} \u2014 credentials re-resolved, retrying once.`,
         )
         turn.buffer = turn.buffer.filter(event => event.type === 'turn_start')
         this.emitChunk(turn, { type: 'retry_scheduled', text: formatAuthRetryContent(), retry })
         if (turn.abortController.signal.aborted) break
         continue
+      }
+
+      if (!result.willRetry && result.refusal) {
+        // A safety refusal is a verdict on the strand history, which every
+        // request carries again: own cause, no retry, fixed notice only.
+        this.failTurn(turn, {
+          cause: 'refusal',
+          error: SAFETY_REFUSAL_NOTICE,
+          attempts: attempt,
+          retryable: false,
+        }, 'safety_refusal')
+        break
       }
 
       if (!result.willRetry) {
@@ -1309,7 +1543,7 @@ export class TurnRunner {
           attempts: attempt,
           retryable: result.retryable,
           ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}),
-        }, errorTextClass(result.error))
+        }, result.cls)
         break
       }
 
@@ -1331,7 +1565,7 @@ export class TurnRunner {
       }
       console.warn(
         `[turn-runner] Retryable provider error (user=${turn.userId}, session=${turn.sessionId}): `
-        + `${errorTextClass(result.error)} — retry ${attempt}/${policy.maxRetries} in ${retry.delayMs}ms.`,
+        + `${result.cls} — retry ${attempt}/${policy.maxRetries} in ${retry.delayMs}ms.`,
       )
 
       // The failed attempt is discarded, so drop its events from the replay
@@ -1380,7 +1614,7 @@ export class TurnRunner {
       stall.error = error
       stall.retryable = retryable
     })
-    let failure: { error: string; publicError: string; retryable: boolean; diagnostic?: ProviderErrorDiagnostic } | null = null
+    let failure: { error: string; publicError: string; retryable: boolean; diagnostic?: ProviderErrorDiagnostic; refusal?: boolean; cls: LogSafeErrorClass } | null = null
 
     try {
       const continueTurn = attempt > 0 || input.continueFromTranscript === true
@@ -1432,10 +1666,22 @@ export class TurnRunner {
           // the runtime, or comes from an older producer: then the public
           // form is derived here so raw text can never pass through.
           const error = chunk.rawError ?? chunk.error ?? 'Unknown provider error'
+          // The runtime decided the class once, from the structured error
+          // (status, name/code, pi-ai stop reason) before any text (review
+          // R2, blocker 2). Only a chunk of an older producer without that
+          // class is classified here, by the same ordered text classifier.
+          const cls: LogSafeErrorClass = chunk.safetyRefusal === true
+            ? 'safety_refusal'
+            : chunk.errorClass ?? errorTextClass(error)
+          if (cls === 'safety_refusal') {
+            failure = { error, publicError: SAFETY_REFUSAL_NOTICE, retryable: false, refusal: true, cls }
+            break
+          }
           failure = {
             error,
-            publicError: chunk.rawError !== undefined ? (chunk.error ?? publicProviderError(chunk.rawError)) : publicProviderError(chunk.error),
-            retryable: this.isRetryableFailure(turn, error),
+            publicError: chunk.rawError !== undefined ? (chunk.error ?? publicErrorForClass(cls)) : publicProviderError(chunk.error),
+            retryable: this.isRetryableClassifiedFailure(turn, error, cls),
+            cls,
             ...(chunk.diagnostic ? { diagnostic: chunk.diagnostic } : {}),
           }
           break
@@ -1453,10 +1699,18 @@ export class TurnRunner {
     } catch (err) {
       if (!this.isAttemptAborted(turn)) {
         const message = (err as Error).message
-        failure = {
+        const cls = providerErrorClass(err)
+        failure = cls === 'safety_refusal' ? {
+          error: `Agent error: ${message}`,
+          publicError: SAFETY_REFUSAL_NOTICE,
+          retryable: false,
+          refusal: true,
+          cls,
+        } : {
           error: `Agent error: ${message}`,
           publicError: `Agent error: ${errorClass(err)}`,
-          retryable: this.isRetryableFailure(turn, message),
+          retryable: this.isRetryableClassifiedFailure(turn, message, cls),
+          cls,
         }
       }
     } finally {
@@ -1468,7 +1722,7 @@ export class TurnRunner {
     // exceeded native first-token budget is not (an automatic retry would put
     // the same long prefill straight back into the same local runner queue).
     // The watchdog texts are the runner's own, so they are public as they are.
-    if (stall.error) failure = { error: stall.error, publicError: stall.error, retryable: stall.retryable }
+    if (stall.error) failure = { error: stall.error, publicError: stall.error, retryable: stall.retryable, cls: errorTextClass(stall.error) }
 
     // A user abort ends the turn even if the watchdog fired first: only the
     // watchdog's own kill counts as a retryable failure.
@@ -1488,7 +1742,8 @@ export class TurnRunner {
     // says the credential was re-resolved does the attempt get repeated.
     const authRetry = allowAuthRecovery
       && !failure.retryable
-      && isAuthError(failure.error)
+      && !failure.refusal
+      && isAuthClassifiedFailure(failure.error, failure.cls)
       && await this.tryRecoverAuth(turn, failure.error)
 
     const willRetry = authRetry || (policy.enabled && attempt < policy.maxRetries && failure.retryable)
@@ -1498,7 +1753,17 @@ export class TurnRunner {
     if (willRetry) transcript.discard()
     else this.commitTranscript(turn, transcript)
 
-    return { status: 'failed', error: failure.error, publicError: failure.publicError, retryable: failure.retryable, willRetry, authRetry, ...(failure.diagnostic ? { diagnostic: failure.diagnostic } : {}) }
+    return {
+      status: 'failed',
+      error: failure.error,
+      publicError: failure.publicError,
+      retryable: failure.retryable,
+      willRetry,
+      authRetry,
+      ...(failure.diagnostic ? { diagnostic: failure.diagnostic } : {}),
+      ...(failure.refusal ? { refusal: true } : {}),
+      cls: failure.cls,
+    }
   }
 
   /**
@@ -1522,7 +1787,9 @@ export class TurnRunner {
     const info: TurnErrorInfo = {
       ...failure,
       occurredAt: new Date().toISOString(),
-      retryActionId: newTurnRetryActionId(),
+      // No Retry button for a safety refusal (operator decision 2026-11-22): a retry
+      // would send the same history again and produce another flagged request.
+      ...(failure.cause === 'refusal' ? {} : { retryActionId: newTurnRetryActionId() }),
     }
     const content = formatTurnErrorContent(info)
 
@@ -1611,6 +1878,18 @@ export class TurnRunner {
   private isRetryableFailure(turn: TurnState, error: string): boolean {
     if (isAbortError(error) && !this.isAttemptAborted(turn)) return true
     return isRetryableTurnError(error)
+  }
+
+  /**
+   * Retry decision with the structured class first (review R2, blocker 2):
+   * a refusal, an auth rejection and a proven context overflow are never
+   * retried, rate limit / 5xx / network always; anything else falls back to
+   * the text classifier.
+   */
+  private isRetryableClassifiedFailure(turn: TurnState, error: string, cls: LogSafeErrorClass): boolean {
+    if (cls === 'safety_refusal' || cls === 'auth' || cls === 'context_overflow') return false
+    if (cls === 'rate_limited' || cls === 'network' || /^http_5\d\d$/.test(cls)) return true
+    return this.isRetryableFailure(turn, error)
   }
 
   private emitChunk(turn: TurnState, chunk: ResponseChunk, opts?: { preamble?: boolean }): void {

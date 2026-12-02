@@ -297,3 +297,157 @@ describe('TranscriptCompactor provider usage', () => {
     expect(c.stats().trims).toBe(1)
   })
 })
+
+
+describe('external actions in the task digest', () => {
+  // Successful sends carry details.status 'sent', like the real email_send tool.
+  function mailResult(toolCallId: string, text: string): AgentMessage {
+    return { ...toolResult(toolCallId, text), toolName: 'email_send', details: { status: 'sent' } } as unknown as AgentMessage
+  }
+  function transcript(count: number, failed = false, secret = false): AgentMessage[] {
+    const msgs = buildTranscript(1)
+    const call = (msgs[1] as { content: unknown[] }).content[1] as { name: string; arguments: unknown }
+    call.name = 'email_send'
+    call.arguments = { to: [secret ? 'secret12345678901234567890@example.com' : 'reader@example.com'] }
+    const result = msgs[2] as { toolName: string; details?: unknown }
+    result.toolName = 'email_send'
+    result.details = failed ? { status: 'failed', error: true } : { status: 'sent' }
+    for (let i = 1; i < count; i++) {
+      const a = assistant(`step ${i}`, `mail${i}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = 'email_send'
+      b.arguments = { to: ['reader@example.com'] }
+      msgs.push(a as AgentMessage, mailResult(`mail${i}`, 'x'.repeat(4000)))
+    }
+    return msgs
+  }
+  it('retains the earliest completed action beyond indexLines and keeps the cache stable', () => {
+    const c = new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 })
+    const msgs = transcript(20)
+    const first = textOf(c.compact(msgs)[0])
+    expect(first).toContain('[action] email_send to="reader@example.com": completed')
+    expect(textOf(c.compact(msgs)[0])).toBe(first)
+  })
+  it('marks details.error failures rather than completed actions', () => {
+    const c = new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 })
+    expect(textOf(c.compact(transcript(20, true))[0])).toContain('[action] email_send to="reader@example.com": failed')
+  })
+  it('reports an unknown outcome when no tool result is recorded', () => {
+    const msgs = transcript(20)
+    msgs.splice(2, 1)
+    const c = new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 })
+    expect(textOf(c.compact(msgs)[0])).toContain('[action] email_send to="reader@example.com": outcome unknown')
+  })
+  it('keeps a send after 200 hidden mixed repeatable calls', () => {
+    const msgs = transcript(1)
+    for (let i = 0; i < 200; i++) {
+      const a = assistant(`step ${i}`, `repeat${i}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = i % 2 ? 'write_file' : 'web_fetch'
+      b.arguments = { path: `file${i}` }
+      msgs.push(a as AgentMessage, toolResult(`repeat${i}`, 'x'.repeat(4000)))
+    }
+    msgs.push(user('x'.repeat(20000))) // All 200 calls are outside the retained tail.
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest).toContain('[action] email_send to="reader@example.com": completed')
+    expect(digest).toContain('write_file ×100')
+    expect(digest).toContain('web_fetch ×100')
+    expect(digest).not.toContain('[action] write_file path=')
+  })
+  it('retains the last 60 distinct harmful actions independently of repeatable tools', () => {
+    const msgs = transcript(1)
+    for (let i = 0; i < 80; i++) {
+      const a = assistant(`step ${i}`, `mail${i}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = 'email_send'
+      b.arguments = { to: [`recipient${i}@example.com`] }
+      msgs.push(a as AgentMessage, mailResult(`mail${i}`, 'x'.repeat(4000)))
+    }
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest).toContain('older external actions not listed')
+    expect(digest.split('\n').filter(l => l.startsWith('[action]')).length).toBe(60)
+    expect(digest).not.toContain('recipient0@example.com')
+  })
+  it('folds only consecutive identical action, target and outcome lines', () => {
+    const msgs = transcript(1)
+    for (const [index, to] of ['reader@example.com', 'other@example.com', 'reader@example.com'].entries()) {
+      const a = assistant(`step ${index}`, `fold${index}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = 'email_send'
+      b.arguments = { to: [to] }
+      msgs.push(a as AgentMessage, mailResult(`fold${index}`, 'x'.repeat(4000)))
+    }
+    for (let i = 0; i < 15; i++) msgs.push(assistant(`ordinary ${i}`, `ordinary${i}`), toolResult(`ordinary${i}`, 'x'.repeat(4000)))
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest.split('\n').filter(line => line.startsWith('[action] email_send to="reader@example.com"')))
+      .toEqual(['[action] email_send to="reader@example.com": completed ×2', '[action] email_send to="reader@example.com": completed'])
+    expect(digest).toContain('[action] email_send to="other@example.com": completed')
+  })
+  it('marks a result awaiting approval', () => {
+    const msgs = transcript(20)
+    ;(msgs[2] as { details?: unknown }).details = { status: 'pending' }
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest).toContain('email_send to="reader@example.com": pending approval, do not resend')
+    expect(digest).not.toContain('email_send to="reader@example.com": completed ×19')
+  })
+  it('marks a blocked send and an unknown SMTP outcome instead of completed', () => {
+    const msgs = transcript(20)
+    ;(msgs[2] as { details?: unknown }).details = { status: 'blocked' }
+    ;(msgs[4] as { details?: unknown }).details = { status: 'sending', outcome: 'unknown' }
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest).toContain('email_send to="reader@example.com": blocked, not sent')
+    expect(digest).toContain('email_send to="reader@example.com": outcome unknown, check send log')
+  })
+  it('lists shell calls with an external effect and counts MCP calls as effects unknown', () => {
+    const msgs = transcript(1)
+    const calls: Array<[string, unknown]> = [
+      ['shell', { command: 'git -C /workspace/repo push origin loop/paket1' }],
+      ['shell', { command: 'curl -s -X POST https://api.example.com/items -d @body.json' }],
+      ['shell', { command: 'ls -la /workspace' }],
+      ['mcp_github_create_issue', { title: 'x' }],
+    ]
+    for (const [index, [name, args]] of calls.entries()) {
+      const a = assistant(`step ${index}`, `sh${index}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = name
+      b.arguments = args
+      msgs.push(a as AgentMessage, toolResult(`sh${index}`, 'x'.repeat(4000)))
+    }
+    for (let i = 0; i < 15; i++) msgs.push(assistant(`ordinary ${i}`, `ordinary${i}`), toolResult(`ordinary${i}`, 'x'.repeat(4000)))
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    expect(digest).toContain('[action] shell effect="git push" cmd="git -C /workspace/repo push origin loop/paket1": ran, check state before repeating')
+    expect(digest).toContain('[action] shell effect="http write"')
+    expect(digest).not.toContain('cmd="ls -la /workspace"')
+    expect(digest).toContain('[action] effects unknown, check state before repeating: mcp_github_create_issue ×1')
+    expect(digest).toContain('best effort')
+  })
+  it('names the tools of capped actions instead of dropping them silently', () => {
+    const msgs = transcript(1)
+    for (let i = 0; i < 70; i++) {
+      const a = assistant(`step ${i}`, `cap${i}`) as { content: unknown[] }
+      const b = a.content[1] as { name: string; arguments: unknown }
+      b.name = i < 5 ? 'shell' : 'email_send'
+      b.arguments = i < 5 ? { command: `ssh host${i} uptime` } : { to: [`r${i}@example.com`] }
+      msgs.push(a as AgentMessage, i < 5 ? toolResult(`cap${i}`, 'x'.repeat(4000)) : mailResult(`cap${i}`, 'x'.repeat(4000)))
+    }
+    const digest = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(msgs)[0])
+    const countLine = digest.split('\n').find(line => line.includes('older external actions not listed'))!
+    expect(countLine).toMatch(/^\(\d+ older external actions not listed: .*; check the external state before repeating any of them\)$/)
+    expect(countLine).toContain('shell ×5')
+    expect(countLine).toMatch(/email_send ×\d+/)
+    // Retained plus omitted covers every recorded effect.
+    const omittedCount = Number(/^\((\d+)/.exec(countLine)![1])
+    expect(omittedCount + digest.split('\n').filter(l => l.startsWith('[action] ')).length).toBeGreaterThanOrEqual(70)
+  })
+  it('limits retained actions and redacts token-like targets', () => {
+    const c = new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 })
+    const digest = textOf(c.compact(transcript(80, false, true))[0])
+    expect(digest).toContain('older external actions not listed')
+    expect(digest.split('\n').filter(l => l.startsWith('[action]')).length).toBe(1)
+    expect(digest).toContain('×60')
+    const visible = textOf(new TranscriptCompactor({ windowTokens: 4000, targetTokens: 2000, indexLines: 2 }).compact(transcript(20, false, true))[0])
+    expect(visible).toContain('email_send to="[redacted]": completed')
+    expect(visible).not.toContain('secret12345678901234567890')
+    expect(digest).not.toContain('secret12345678901234567890')
+  })
+})

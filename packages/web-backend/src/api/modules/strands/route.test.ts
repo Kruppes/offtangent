@@ -576,6 +576,7 @@ describe('strand task tree', () => {
     triggerType?: string
     resultStatus?: string | null
     errorMessage?: string | null
+    createdAt?: string
   }): void {
     db.prepare(
       `INSERT INTO tasks (id, name, prompt, status, trigger_type, trigger_source_id, session_id, result_status, error_message, agent_id, created_at)
@@ -589,7 +590,7 @@ describe('strand task tree', () => {
       over.sessionId ?? null,
       over.resultStatus ?? null,
       over.errorMessage ?? null,
-      `2025-09-15 10:00:${String(over.id.length).padStart(2, '0')}`,
+      over.createdAt ?? `2025-09-15 10:00:${String(over.id.length).padStart(2, '0')}`,
     )
   }
 
@@ -715,6 +716,39 @@ describe('strand task tree', () => {
     const finalById = Object.fromEntries((final.body.tasks as Array<Record<string, unknown>>).map(t => [t.id, t.dismissedAt]))
     expect(finalById['ack-done']).toBeNull()
     expect(finalById['ack-fail']).toBe(ok.body.dismissedAt)
+  })
+
+  it('dismisses a new failed task in a strand with more tasks than the tree node cap', async () => {
+    const strand = sessionManager.createThread('1', 'main', 'Crowded')
+    for (let i = 0; i < 230; i++) {
+      const id = `crowd-old-${i}`
+      taskSession(`sess-${id}`, strand.id)
+      const minute = String(i % 60).padStart(2, '0')
+      const hour = String(Math.floor(i / 60)).padStart(2, '0')
+      insertTask({ id, name: `Old ${i}`, status: 'completed', resultStatus: 'completed', sessionId: `sess-${id}`, createdAt: `2026-10-31 ${hour}:${minute}:00` })
+    }
+    taskSession('sess-crowd-new-fail', strand.id)
+    insertTask({ id: 'crowd-new-fail', name: 'New fail', status: 'failed', resultStatus: 'failed', errorMessage: 'exit 1', sessionId: 'sess-crowd-new-fail', createdAt: '2026-11-23 09:00:00' })
+    taskSession('sess-crowd-new-live', strand.id)
+    insertTask({ id: 'crowd-new-live', name: 'New live', status: 'running', sessionId: 'sess-crowd-new-live', createdAt: '2026-11-23 09:05:00' })
+
+    const all = await api('GET', `/api/strands/${strand.id}/tasks?include=all`)
+    const allIds = (all.body.tasks as Array<Record<string, unknown>>).map(t => t.id)
+    expect(all.body.truncated).toBe(true)
+    expect(allIds).toContain('crowd-new-fail')
+    expect(allIds).not.toContain('crowd-old-0')
+
+    const ok = await api('POST', `/api/strands/${strand.id}/activity/dismiss`, { ids: ['crowd-new-fail', 'crowd-old-0'] })
+    expect(ok.status).toBe(200)
+    expect(ok.body.dismissed).toEqual(['crowd-new-fail', 'crowd-old-0'])
+
+    const live = await api('POST', `/api/strands/${strand.id}/activity/dismiss`, { ids: ['crowd-new-live'] })
+    expect(live.status).toBe(409)
+    expect(live.body.code).toBe('task_live')
+
+    const active = await api('GET', `/api/strands/${strand.id}/tasks?include=active`)
+    const failed = (active.body.tasks as Array<Record<string, unknown>>).find(t => t.id === 'crowd-new-fail')
+    expect(failed?.dismissedAt).toBe(ok.body.dismissedAt)
   })
 
   it('never leaks the tasks of another strand', async () => {

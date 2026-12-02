@@ -577,3 +577,141 @@ it('delivers an existing worker through the new strand persona without rewriting
   expect(deliveries).toEqual([`${strand.id}:coder`])
   expect(store.getById(worker.id)).toMatchObject({ agentId: 'builder', delegatedBy: 'main' })
 })
+
+describe('goal outbox replay is idempotent at the channel (review M4)', () => {
+  it('feed path: the same delivery key twice yields one feed row and one Telegram message', async () => {
+    const done = finishedTask({ summary: 'GOAL_MET' })
+    const input = { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:t:result:7' }
+    const first = await routeTaskOutcome(deps(), input)
+    await settle()
+    // Crash between channel delivery and the outbox `delivered` mark → replay.
+    const second = await routeTaskOutcome(deps(), input)
+    await settle()
+    expect(first.duplicate).toBeUndefined()
+    expect(second.duplicate).toBe(true)
+    expect(listFeedItems(db, '1').filter(item => item.taskId === done.id)).toHaveLength(1)
+    expect(telegram).toHaveLength(1)
+  })
+
+  it('strand path: the persisted injection row (id = key) stops the replay', async () => {
+    const strand = sessionManager.createThread('1', 'main')
+    const task = store.create({ name: 'Goal', prompt: 'p', triggerType: 'user', sessionId: backgroundSession('task', strand.id) })
+    const done = store.update(task.id, { status: 'completed', resultSummary: 'GOAL_MET', resultStatus: 'completed' })!
+    const persisting = deps({
+      injectIntoStrand: ({ task: t, userId, strandId, agentId, deliveryKey }) => {
+        injections.push({ taskId: t.id, strandId, userId })
+        db.prepare('INSERT INTO task_injections (id, task_id, kind, user_id, agent_id, session_id, payload) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(deliveryKey, t.id, 'task_result', userId, agentId, strandId, 'x')
+      },
+    })
+    const input = { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:s:result:3' }
+    await routeTaskOutcome(persisting, input)
+    await settle()
+    const again = await routeTaskOutcome(persisting, input)
+    await settle()
+    expect(again.duplicate).toBe(true)
+    expect(injections).toHaveLength(1)
+    expect(listFeedItems(db, '1').filter(item => item.taskId === done.id)).toHaveLength(1)
+  })
+
+  it('live parent path: a replay with the same key is not steered into the parent a second time', async () => {
+    const strand = sessionManager.createThread('1', 'main', 'Research')
+    const parent = store.create({ name: 'Parent', prompt: 'delegate', triggerType: 'user',
+      sessionId: backgroundSession('task', strand.id), agentId: 'main' })
+    store.update(parent.id, { status: 'running' })
+    const child = store.create({ name: 'Goal child', prompt: 'result', triggerType: 'agent',
+      triggerSourceId: parent.id, sessionId: backgroundSession('task'), agentId: 'main' })
+    const done = store.update(child.id, { status: 'completed', resultStatus: 'completed', resultSummary: 'GOAL_MET' })!
+    const steered: string[] = []
+    const d = deps({ deliverToParent: ({ parentTask }) => { steered.push(parentTask.id); return true } })
+    const input = { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:p:result:4' }
+    const first = await routeTaskOutcome(d, input)
+    // Delivery threw after the steer / claim expired → the outbox retries in the same process.
+    const second = await routeTaskOutcome(d, input)
+    await settle()
+    expect(first.target).toBe('parent')
+    expect(second.duplicate).toBe(true)
+    expect(steered).toEqual([parent.id])
+    expect(injections).toEqual([])
+    expect(listFeedItems(db, '1')).toHaveLength(0)
+  })
+
+  it('live parent path: neither a steer nor a resume receipt of an earlier process instance blocks the replay (review R4)', async () => {
+    const strand = sessionManager.createThread('1', 'main', 'Research')
+    const parent = store.create({ name: 'Parent', prompt: 'delegate', triggerType: 'user',
+      sessionId: backgroundSession('task', strand.id), agentId: 'main' })
+    store.update(parent.id, { status: 'running' })
+    const child = store.create({ name: 'Goal child', prompt: 'result', triggerType: 'agent',
+      triggerSourceId: parent.id, sessionId: backgroundSession('task'), agentId: 'main' })
+    const done = store.update(child.id, { status: 'completed', resultStatus: 'completed', resultSummary: 'GOAL_MET' })!
+    const steered: string[] = []
+    const d = deps({ deliverToParent: ({ parentTask }) => { steered.push(parentTask.id); return true } })
+    // The in-memory steer of the dead process is gone with its run → deliver again.
+    db.prepare('INSERT INTO goal_delivery_receipts (delivery_key, channel, boot_id, delivered_at) VALUES (?, ?, ?, ?)')
+      .run('goal-outbox:p:result:5', 'parent_steer', 'previous-process', '2026-11-20T00:00:00Z')
+    const replay = await routeTaskOutcome(d, { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:p:result:5' })
+    expect(replay.duplicate).toBeUndefined()
+    expect(steered).toEqual([parent.id])
+    // R4: a resume hands the message to the parent's IN-MEMORY run (resumeTask
+    // keeps the same agent, the text is no persisted injection). A crash after
+    // the receipt but before the parent consumed the prompt loses it, so the
+    // receipt of a dead process must not stop the replay either.
+    db.prepare('INSERT INTO goal_delivery_receipts (delivery_key, channel, boot_id, delivered_at) VALUES (?, ?, ?, ?)')
+      .run('goal-outbox:p:result:6', 'parent_resume', 'previous-process', '2026-11-20T00:00:00Z')
+    const again = await routeTaskOutcome(d, { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:p:result:6' })
+    await settle()
+    expect(again.duplicate).toBeUndefined()
+    expect(steered).toEqual([parent.id, parent.id])
+    // In the SAME process the resume receipt still dedupes (the run that got it is alive).
+    const same = await routeTaskOutcome(d, { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:p:result:6' })
+    expect(same.duplicate).toBe(true)
+  })
+
+  it('R6 feed path: a failed feed INSERT of a keyed goal delivery rejects (outbox retries); the replay writes exactly one row', async () => {
+    const done = finishedTask({ summary: 'GOAL_MET' })
+    const input = { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:t:result:9' }
+    db.exec("CREATE TRIGGER r6_feed_fail BEFORE INSERT ON feed_items BEGIN SELECT RAISE(ABORT, 'feed write failed'); END")
+    await expect(routeTaskOutcome(deps(), input)).rejects.toThrow(/not persisted/)
+    await settle()
+    expect(telegram).toHaveLength(0) // nothing announced for a result that is not stored
+    db.exec('DROP TRIGGER r6_feed_fail')
+    const replay = await routeTaskOutcome(deps(), input)
+    await settle()
+    expect(replay.duplicate).toBeUndefined()
+    expect(replay.feedItemId).toBeTruthy()
+    expect(listFeedItems(db, '1').filter(item => item.taskId === done.id)).toHaveLength(1)
+    expect(telegram).toHaveLength(1)
+  })
+
+  it('R6 strand path: injection persisted but feed INSERT failed → reject; the replay repairs the feed row without a second injection', async () => {
+    const strand = sessionManager.createThread('1', 'main')
+    const task = store.create({ name: 'Goal', prompt: 'p', triggerType: 'user', sessionId: backgroundSession('task', strand.id) })
+    const done = store.update(task.id, { status: 'completed', resultSummary: 'GOAL_MET', resultStatus: 'completed' })!
+    const persisting = deps({
+      injectIntoStrand: ({ task: t, userId, strandId, agentId, deliveryKey }) => {
+        injections.push({ taskId: t.id, strandId, userId })
+        db.prepare('INSERT INTO task_injections (id, task_id, kind, user_id, agent_id, session_id, payload) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(deliveryKey, t.id, 'task_result', userId, agentId, strandId, 'x')
+      },
+    })
+    const input = { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1, deliveryKey: 'goal-outbox:s:result:8' }
+    db.exec("CREATE TRIGGER r6_feed_fail2 BEFORE INSERT ON feed_items BEGIN SELECT RAISE(ABORT, 'feed write failed'); END")
+    await expect(routeTaskOutcome(persisting, input)).rejects.toThrow(/not persisted/)
+    db.exec('DROP TRIGGER r6_feed_fail2')
+    const replay = await routeTaskOutcome(persisting, input)
+    await settle()
+    expect(replay.target).toBe('strand')
+    expect(injections).toHaveLength(1)
+    expect(listFeedItems(db, '1').filter(item => item.taskId === done.id)).toHaveLength(1)
+    const third = await routeTaskOutcome(persisting, input)
+    expect(third.duplicate).toBe(true)
+  })
+
+  it('without a key (non-goal tasks) behaviour is unchanged: each call delivers', async () => {
+    const done = finishedTask()
+    await routeTaskOutcome(deps(), { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1 })
+    await routeTaskOutcome(deps(), { task: done, injection: 'x', userId: 1, agentId: 'main', durationMinutes: 1 })
+    await settle()
+    expect(listFeedItems(db, '1').filter(item => item.taskId === done.id)).toHaveLength(2)
+  })
+})

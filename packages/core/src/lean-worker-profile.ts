@@ -28,6 +28,7 @@
  */
 import { PROVIDER_TYPE_PRESETS, buildModel, resolveEffectiveBaseUrl } from './provider-config.js'
 import type { ProviderConfig } from './provider-config.js'
+import { isLocalUrl } from './local-endpoint.js'
 import { Check, Errors } from 'typebox/value'
 import { Compile } from 'typebox/schema'
 import { parseOutputSchema } from './task-output-schema.js'
@@ -57,18 +58,6 @@ export function parseWorkerProfileInput(value: unknown): { ok: true; profile: Wo
   const profile = normalizeWorkerProfile(value)
   if (!profile) return { ok: false, error: `Error: worker_profile must be "${LEAN_LOCAL_PROFILE}" (got "${String(value)}").` }
   return { ok: true, profile }
-}
-
-const LOCAL_HOST = /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[a-z0-9-]+\.local|host\.docker\.internal)$/i
-
-function isLocalUrl(raw: string | null | undefined): boolean {
-  const url = (raw ?? '').trim()
-  if (!url) return false
-  try {
-    return LOCAL_HOST.test(new URL(url).hostname)
-  } catch {
-    return false
-  }
 }
 
 /**

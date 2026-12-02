@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import type { Thread, Project } from '@axiom/core'
-import { SEARCH_MAX_LENGTH, filterQuery, highlightParts, normalizeSearch, readFilters, useStrandPagination, type StrandRow } from './pagination'
+import { SEARCH_MAX_LENGTH, filterQuery, highlightParts, normalizeSearch, useStrandPagination, type StrandFilters, type StrandRow } from './pagination'
 import StrandActions from './StrandActions.vue'
 import MessageSearchResults from './MessageSearchResults.vue'
 import { parseBackendTimestamp } from '~/utils/datetime'
 import { useShellCommands } from '~/composables/useShellCommands'
 import {
-  STRAND_SORTS, activeFilterCount as countFilters, clearFilters, filterRows, groupRows, mergeOverviewQuery, overviewQueryOf,
-  parseOverviewQuery, previewLine, relativeParts, sortRows, type OverviewState, type StrandSort,
+  STRAND_SORTS, activeFilterCount as countFilters, clearFilters, filterRows, groupRows, mergeOverviewQuery,
+  parseOverviewQuery, previewLine, relativeParts, serializeOverviewState, sortRows, type OverviewState, type StrandSort,
 } from '~/utils/strandOverview'
 import { STRAND_ROW_TRANSITION_NAME } from '~/utils/strandTransition'
 /** Turn state of other strands as reported by the chat socket (`sessionActivity`). */
@@ -40,11 +40,23 @@ const metadataError = ref(false)
 const selected = ref<Thread | null>(null)
 const scrollElement = ref<HTMLElement | null>(null)
 function manage(strand: Thread) { selected.value = { ...strand }; scrollElement.value?.scrollTo({ top: 0 }) }
-/** Server side part of the query (what the list endpoint filters). */
-const filters = computed(() => readFilters(route.query, props.projectId))
-/** The whole overview state, including the client side chips and the sort. */
-const state = computed<OverviewState>(() => ({ ...parseOverviewQuery(route.query), q: filters.value.q, project_id: filters.value.project_id }))
-const activeFilterCount = computed(() => countFilters(state.value, !!props.projectId))
+/**
+ * The overview state of a query as this list owns it; a fixed project scope
+ * replaces `project_id`. The one reading of the URL: the controls, the key
+ * comparison and the server query all go through it, so a repeated key
+ * (`?q=a&q=b`, first value wins) cannot show one thing and fetch another.
+ */
+function stateOf(query: Record<string, unknown>): OverviewState {
+  const parsed = parseOverviewQuery(query)
+  return { ...parsed, q: normalizeSearch(parsed.q), project_id: props.projectId ?? parsed.project_id }
+}
+/** The whole overview state of the URL, including the client side chips and the sort. */
+const state = computed<OverviewState>(() => stateOf(route.query))
+/** Server side part of the state (what the list endpoint filters). */
+const filters = computed<StrandFilters>(() => {
+  const { project_id, tag, now, include_archived, q } = state.value
+  return { project_id, tag, now, include_archived, q }
+})
 const pager = useStrandPagination(async offset => {
   const query = new URLSearchParams({ ...filterQuery(filters.value), limit: '100', offset: String(offset) })
   return (await apiFetch<{ strands: StrandRow[] }>(`/api/strands?${query}`)).strands
@@ -65,36 +77,125 @@ const loadingAll = computed(() => state.value.sort !== 'activity' && !ended.valu
 watch([() => state.value.sort, loading, () => rows.value.length], () => {
   if (loadingAll.value && !loading.value) void pager.next()
 })
-function writeState(next: OverviewState) {
-  const query = mergeOverviewQuery(route.query, next)
-  if (props.projectId) delete query.project_id
-  void router.replace({ query })
+// ── Wanted state of the controls ─────────────────────────────────────
+// `desired` is what the user asked for: the search text as typed plus every
+// filter and the sort. The controls show it, every navigation and every strand
+// link is built from it. The route only feeds it back when someone else
+// changed the URL (Back/Forward, a link, a cleared URL).
+/** The URL keys of a state: `q` as sent, `project_id` left out in a project scope. */
+function urlStateOf(next: OverviewState): OverviewState {
+  return { ...next, q: normalizeSearch(next.q), project_id: props.projectId ? '' : next.project_id }
 }
-function setFilter(key: string, value: string | boolean) {
-  const query = { ...route.query }
-  for (const name of ['project_id', 'tag', 'now', 'include_archived', 'q']) delete query[name]
-  Object.assign(query, filterQuery({ ...filters.value, [key]: value }))
-  if (props.projectId) delete query.project_id
-  void router.replace({ query })
+function keyOf(next: OverviewState): string { return JSON.stringify(serializeOverviewState(urlStateOf(next))) }
+const desired = ref<OverviewState>(stateOf(route.query))
+const activeFilterCount = computed(() => countFilters(desired.value, !!props.projectId))
+// The search text reaches the URL 250 ms after the last keystroke; everything
+// else at once (and takes a pending text along). Starting or clearing a search
+// pushes a history entry, so Back returns to the list before; any other change
+// replaces it, so Back is not one step per letter or chip.
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+let generation = 0
+/**
+ * Own navigations that may still land, by the key of their target. Only the
+ * newest navigation can finalize in Vue Router, but an older one that already
+ * finalized may still reach the route watcher after a newer one started; it
+ * must neither overwrite `desired` nor count as external.
+ * Not bounded by count: an entry leaves only when its navigation is done
+ * (settled and its echo processed, refused, overtaken by a newer target the
+ * watcher processed, or unmount). A count cap could evict a finalized target
+ * whose echo the watcher has not read yet and make it look external.
+ */
+const inFlight = new Map<string, number>()
+function track(key: string, own: number) {
+  // Re-insert so insertion order stays generation order.
+  inFlight.delete(key)
+  inFlight.set(key, own)
 }
+function cancelSearchTimer() {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = null
+}
+function navigate() {
+  cancelSearchTimer()
+  const current = stateOf(route.query)
+  const target = urlStateOf(desired.value)
+  const key = keyOf(target)
+  // A pending own navigation must still be overtaken, even by the current URL.
+  if (key === keyOf(current) && !inFlight.size) return
+  const query = mergeOverviewQuery(route.query, target)
+  const own = ++generation
+  track(key, own)
+  const settled = (refused: boolean) => {
+    if (inFlight.get(key) !== own) return
+    inFlight.delete(key)
+    // A guard refused or aborted the newest own navigation: the URL did not
+    // move, so the controls show the URL again. Not when a newer navigation
+    // or a pending text owns `desired`, and not for a mere duplicate.
+    // Older entries cannot finalize any more once the newest settled.
+    if (!refused || own !== generation || searchTimer) return
+    inFlight.clear()
+    desired.value = stateOf(route.query)
+  }
+  void Promise.resolve((!current.q !== !target.q ? router.push : router.replace)({ query })).then(
+    (failure) => { if (failure) settled(isRefused(failure)) },
+    () => settled(true),
+  )
+}
+/** Vue Router's NavigationFailureType: aborted 4, cancelled 8 (duplicated 16 is no refusal). */
+function isRefused(failure: unknown): boolean {
+  const type = (failure as { type?: unknown } | null)?.type
+  return typeof type === 'number' && (type & (4 | 8)) !== 0
+}
+function navigateSoon() {
+  cancelSearchTimer()
+  searchTimer = setTimeout(navigate, 250)
+}
+function change(next: Partial<OverviewState>) {
+  desired.value = { ...desired.value, ...next }
+  navigate()
+}
+// The list never navigates on its own: only a user action calls `navigate()`.
+// Every route change that is neither the echo of `desired` nor a late own
+// target is external (Back/Forward, a link, a guard redirect) and wins.
+watch(() => route.query, (query) => {
+  const landed = stateOf(query)
+  const key = keyOf(landed)
+  if (key === keyOf(desired.value)) {
+    // The URL shows what the user wants: whatever is still pending is older.
+    cancelSearchTimer()
+    inFlight.clear()
+    return
+  }
+  const own = inFlight.get(key)
+  if (own !== undefined) {
+    // An older own target landed after a newer one started: keep `desired`
+    // and the newer navigation; nothing older than this one can land any more.
+    for (const [other, value] of inFlight) if (value <= own) inFlight.delete(other)
+    return
+  }
+  cancelSearchTimer()
+  inFlight.clear()
+  desired.value = landed
+})
 type Chip = 'running' | 'pinned' | 'unsorted' | 'archived' | 'now'
 function chipOn(chip: Chip): boolean {
-  if (chip === 'unsorted') return state.value.project_id === 'none'
-  if (chip === 'archived') return state.value.include_archived
-  return state.value[chip]
+  if (chip === 'unsorted') return desired.value.project_id === 'none'
+  if (chip === 'archived') return desired.value.include_archived
+  return desired.value[chip]
 }
 function toggleChip(chip: Chip) {
   const on = !chipOn(chip)
-  if (chip === 'unsorted') writeState({ ...state.value, project_id: on ? 'none' : '' })
-  else if (chip === 'archived') writeState({ ...state.value, include_archived: on })
-  else writeState({ ...state.value, [chip]: on })
+  if (chip === 'unsorted') change({ project_id: on ? 'none' : '' })
+  else if (chip === 'archived') change({ include_archived: on })
+  else change({ [chip]: on })
 }
 const chips = computed<Chip[]>(() => [
-  'running', 'pinned', ...(props.projectId ? [] : ['unsorted' as const]), 'archived', ...(state.value.now ? ['now' as const] : []),
+  'running', 'pinned', ...(props.projectId ? [] : ['unsorted' as const]), 'archived', ...(desired.value.now ? ['now' as const] : []),
 ])
-function setProject(id: string) { writeState({ ...state.value, project_id: id }) }
-function setSort(sort: StrandSort) { if (sort !== state.value.sort) writeState({ ...state.value, sort }) }
-function resetFilters() { writeState(clearFilters(state.value)) }
+function setProject(id: string) { change({ project_id: id }) }
+function setTag(tag: string) { change({ tag: tag.trim() }) }
+function setSort(sort: StrandSort) { if (sort !== desired.value.sort) change({ sort }) }
+function resetFilters() { change({ ...clearFilters(desired.value), project_id: props.projectId ?? '' }) }
 const filtersOpen = ref(false)
 function project(id: string | null) { return projects.value.find(p => p.id === id) }
 function color(id: string | null) { const value = project(id)?.color; return value && /^#[\da-f]{6}$/i.test(value) ? value : undefined }
@@ -105,7 +206,7 @@ function relative(value: string) {
 }
 function preview(strand: StrandRow) { return previewLine(strand.lastMessage?.content) }
 /** Strand links carry the overview's query, so filters survive the side column and Back. */
-function linkTo(strand: StrandRow) { return { path: `/strands/${encodeURIComponent(strand.id)}`, query: overviewQueryOf(route.query) } }
+function linkTo(strand: StrandRow) { return { path: `/strands/${encodeURIComponent(strand.id)}`, query: serializeOverviewState(urlStateOf(desired.value)) } }
 /** Only one row ever carries the morph name: the open one, or the one that just closed. */
 function morphStyle(id: string) {
   const morph = props.compact ? id === props.activeId : id === props.morphId
@@ -121,38 +222,18 @@ function scroll(event: Event) {
   if (el.scrollHeight - el.scrollTop - el.clientHeight < 400 && !error.value) void pager.next()
 }
 // ── Search (`?q=`, title and message content, server side) ──────────
-// The field updates the URL 250 ms after the last keystroke. Starting or
-// clearing a search pushes a history entry (Back returns to the list before),
-// refining it replaces the entry, so Back is not one step per letter.
 const searchInput = ref<HTMLInputElement | null>(null)
-const searchText = ref(filters.value.q)
 const searchActive = computed(() => filters.value.q !== '')
-let searchTimer: ReturnType<typeof setTimeout> | null = null
-function applySearch(value: string) {
-  if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = null
-  const q = normalizeSearch(value)
-  if (q === filters.value.q) return
-  const query = { ...route.query }
-  delete query.q
-  if (q) query.q = q
-  if (props.projectId) delete query.project_id
-  const navigate = !q || !filters.value.q ? router.push : router.replace
-  void navigate({ query })
+function onSearchInput(text: string) {
+  desired.value = { ...desired.value, q: text }
+  navigateSoon()
 }
-watch(searchText, (value) => {
-  if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => applySearch(value), 250)
-})
-// Back/forward or a link changed `q`: the field follows the URL.
-watch(() => filters.value.q, (q) => { if (normalizeSearch(searchText.value) !== q) searchText.value = q })
 function clearSearch() {
-  searchText.value = ''
-  applySearch('')
+  change({ q: '' })
   searchInput.value?.focus()
 }
 function onSearchKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !searchText.value) return
+  if (event.key !== 'Escape' || !desired.value.q) return
   event.preventDefault()
   event.stopPropagation()
   clearSearch()
@@ -169,7 +250,8 @@ onMounted(() => {
 })
 onUnmounted(() => {
   pager.dispose()
-  if (searchTimer) clearTimeout(searchTimer)
+  cancelSearchTimer()
+  inFlight.clear()
   if (clock) clearInterval(clock)
 })
 const chipClass = 'inline-flex min-h-11 items-center gap-2 rounded-full border px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
@@ -183,11 +265,11 @@ const chipClass = 'inline-flex min-h-11 items-center gap-2 rounded-full border p
           <label for="strand-search" class="mb-1 block text-xs font-medium text-muted-foreground">{{ $t('strandsW3.search') }}</label>
           <div class="relative flex items-center">
             <AppIcon name="search" class="pointer-events-none absolute left-3 text-muted-foreground" />
-            <input id="strand-search" ref="searchInput" :value="searchText" data-testid="strand-search" type="search" autocomplete="off" enterkeyhint="search" :maxlength="SEARCH_MAX_LENGTH"
+            <input id="strand-search" ref="searchInput" :value="desired.q" data-testid="strand-search" type="search" autocomplete="off" enterkeyhint="search" :maxlength="SEARCH_MAX_LENGTH"
               class="w-full min-w-0 rounded-md border border-input bg-background pl-9 pr-12 placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
               :class="compact ? 'min-h-11 text-sm' : 'min-h-12 text-base'"
-              :placeholder="compact ? $t('strandsW3.searchPlaceholder') : $t('strandsW4d.searchPlaceholder')" :aria-describedby="'strand-search-hint'" @input="searchText = ($event.target as HTMLInputElement).value" @keydown="onSearchKeydown" />
-            <button v-if="searchText" type="button" data-testid="strand-search-clear" class="absolute right-0 inline-flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :aria-label="$t('strandsW3.searchClear')" @click="clearSearch">
+              :placeholder="compact ? $t('strandsW3.searchPlaceholder') : $t('strandsW4d.searchPlaceholder')" :aria-describedby="'strand-search-hint'" @input="onSearchInput(($event.target as HTMLInputElement).value)" @keydown="onSearchKeydown" />
+            <button v-if="desired.q" type="button" data-testid="strand-search-clear" class="absolute right-0 inline-flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :aria-label="$t('strandsW3.searchClear')" @click="clearSearch">
               <AppIcon name="close" />
             </button>
           </div>
@@ -208,8 +290,8 @@ const chipClass = 'inline-flex min-h-11 items-center gap-2 rounded-full border p
             </button>
             <label v-if="!projectId" class="relative inline-flex min-w-0 max-w-full">
               <span class="sr-only">{{ $t('strandsW4d.projectChip') }}</span>
-              <select data-testid="project-filter" :class="[chipClass, 'max-w-full min-w-0 appearance-none truncate pr-8', state.project_id && state.project_id !== 'none' ? 'border-primary bg-selected-container text-on-selected-container' : 'border-input bg-background text-foreground hover:bg-accent']"
-                :value="state.project_id === 'none' ? '' : state.project_id" @change="setProject(($event.target as HTMLSelectElement).value)">
+              <select data-testid="project-filter" :class="[chipClass, 'max-w-full min-w-0 appearance-none truncate pr-8', desired.project_id && desired.project_id !== 'none' ? 'border-primary bg-selected-container text-on-selected-container' : 'border-input bg-background text-foreground hover:bg-accent']"
+                :value="desired.project_id === 'none' ? '' : desired.project_id" @change="setProject(($event.target as HTMLSelectElement).value)">
                 <option value="">{{ $t('strandsW4d.allProjects') }}</option>
                 <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
               </select>
@@ -217,8 +299,8 @@ const chipClass = 'inline-flex min-h-11 items-center gap-2 rounded-full border p
             </label>
             <label class="inline-flex min-w-0">
               <span class="sr-only">{{ $t('strandsW3.tag') }}</span>
-              <input data-testid="tag-filter" :class="[chipClass, 'w-28 min-w-0 bg-background placeholder:text-muted-foreground', state.tag ? 'border-primary' : 'border-input']" :placeholder="$t('strandsW4d.tagPlaceholder')"
-                :value="filters.tag" @change="setFilter('tag', ($event.target as HTMLInputElement).value.trim())" />
+              <input data-testid="tag-filter" :class="[chipClass, 'w-28 min-w-0 bg-background placeholder:text-muted-foreground', desired.tag ? 'border-primary' : 'border-input']" :placeholder="$t('strandsW4d.tagPlaceholder')"
+                :value="desired.tag" @change="setTag(($event.target as HTMLInputElement).value)" />
             </label>
             <button v-if="activeFilterCount" type="button" data-testid="strand-filters-clear" class="inline-flex min-h-11 items-center rounded-md px-2 text-sm text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="resetFilters">
               {{ $t('strandsW4d.clearFilters') }}
@@ -227,9 +309,9 @@ const chipClass = 'inline-flex min-h-11 items-center gap-2 rounded-full border p
           <div role="group" :aria-label="$t('strandsW4d.sort')" data-testid="strand-sort" class="flex min-w-0 flex-wrap items-center gap-2 text-sm">
             <span class="text-muted-foreground" aria-hidden="true">{{ $t('strandsW4d.sort') }}</span>
             <div class="inline-flex min-w-0 rounded-md border border-border">
-              <button v-for="sort in STRAND_SORTS" :key="sort" type="button" :data-testid="`strand-sort-${sort}`" :aria-pressed="state.sort === sort"
+              <button v-for="sort in STRAND_SORTS" :key="sort" type="button" :data-testid="`strand-sort-${sort}`" :aria-pressed="desired.sort === sort"
                 class="min-h-11 rounded-md px-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                :class="state.sort === sort ? 'selected-marker-bottom bg-selected-container font-semibold text-on-selected-container' : 'text-muted-foreground hover:text-foreground'"
+                :class="desired.sort === sort ? 'selected-marker-bottom bg-selected-container font-semibold text-on-selected-container' : 'text-muted-foreground hover:text-foreground'"
                 @click="setSort(sort)">{{ $t(`strandsW4d.sortBy.${sort}`) }}</button>
             </div>
           </div>

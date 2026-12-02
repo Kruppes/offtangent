@@ -26,6 +26,7 @@ export const TURN_RETRY_RESOLUTIONS = {
   sessionEnded: '\u26A0\uFE0F Retry is no longer available \u2014 the session has ended.',
   movedOn: '\u26A0\uFE0F Retry is no longer available \u2014 the conversation moved on.',
   busy: '\u26A0\uFE0F Retry is no longer available \u2014 a turn is already running.',
+  refusal: '\u26A0\uFE0F Not retried: the provider\'s safety filter declined this request. Asking again in this strand will likely be declined again; start a new strand with a short handoff instead.',
 } as const
 
 /** Mint the id of the Retry button belonging to one error row. */
@@ -82,7 +83,12 @@ export function createTurnRetryService(deps: TurnRetryServiceDeps): TurnRetrySer
       'SELECT id, session_id, user_id, metadata FROM chat_messages WHERE id = ?'
     ).get(errorMessageId) as ErrorRow | undefined
 
-    if (!row || !parseTurnErrorMetadata(row.metadata)) return fail(TURN_RETRY_RESOLUTIONS.unavailable)
+    const meta = row ? parseTurnErrorMetadata(row.metadata) : null
+    if (!row || !meta) return fail(TURN_RETRY_RESOLUTIONS.unavailable)
+    // A safety refusal is never re-sent (operator decision 2026-11-22): a stale client
+    // or an old Telegram button that still asks for it is answered here, and
+    // no turn starts.
+    if (meta.cause === 'refusal') return fail(TURN_RETRY_RESOLUTIONS.refusal)
 
     const session = db.prepare(
       'SELECT source, ended_at FROM sessions WHERE id = ?'

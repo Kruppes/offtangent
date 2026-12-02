@@ -13,10 +13,13 @@
  * `LIKE ? ESCAPE '\'` substring match instead, wildcards escaped.
  *
  * The result is an ID SET plus, per strand, a short excerpt of its best
- * matching message. Ordering and pagination stay with `listThreads`, exactly
- * like the attention/unread chips, so a search page never comes back short.
+ * matching message, and the hit class of each id: title, then tag or visible
+ * preview (the first 200 characters of the last user/assistant message),
+ * then message content only. Pagination stays with `listThreads`, exactly
+ * like the attention/unread chips, so a search page never comes back short;
+ * it orders by these classes first and keeps its usual order inside one.
  */
-import type { Database } from '@axiom/core'
+import { readDbFor, ReadQueryTimeoutError, type Database } from '@axiom/core'
 
 export const STRAND_SEARCH_MIN_LENGTH = 2
 export const STRAND_SEARCH_MAX_LENGTH = 200
@@ -30,7 +33,14 @@ export interface StrandSearchHits {
   ids: string[]
   /** Plain-text excerpt of the best matching message per strand (no markup). */
   snippets: Map<string, string>
+  /** Hits whose title contains the query (best class). */
+  titleIds: string[]
+  /** Other hits with the query in a tag name or in the visible preview. */
+  metaIds: string[]
 }
+
+/** Length of the list preview (`Thread.lastMessage.content`, core). */
+const PREVIEW_LENGTH = 200
 
 /** Escape LIKE wildcards so `%`, `_` and `\` match themselves (ESCAPE '\'). */
 export function escapeLike(value: string): string {
@@ -70,17 +80,18 @@ function cleanSnippet(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim()
 }
 
-export function searchStrands(
+export async function searchStrands(
   db: Database,
   userId: number,
   q: string,
   options: { includeArchived: boolean },
-): StrandSearchHits {
+): Promise<StrandSearchHits> {
+  const read = readDbFor(db)
   // Defence in depth (review m6): the route already refuses q longer than
   // STRAND_SEARCH_MAX_LENGTH, but any other caller must not be able to push a
   // huge string through the regex, FTS and LIKE paths. Cut it here as well.
   q = q.trim().slice(0, STRAND_SEARCH_MAX_LENGTH).trim()
-  if (q.length === 0) return { ids: [], snippets: new Map() }
+  if (q.length === 0) return { ids: [], snippets: new Map(), titleIds: [], metaIds: [] }
   const user = String(userId)
   const archived = options.includeArchived ? '' : 'AND s.archived = 0'
   const ids: string[] = []
@@ -91,7 +102,7 @@ export function searchStrands(
   let rows: Array<{ id: string; snippet: string | null }> | null = null
   if (ftsQuery) {
     try {
-      rows = db.prepare(
+      rows = await read.all<{ id: string; snippet: string | null }>(
         `SELECT cm.session_id AS id,
                 snippet(chat_messages_fts, 0, '', '', '…', 16) AS snippet
          FROM chat_messages_fts
@@ -104,15 +115,18 @@ export function searchStrands(
            ${archived}
          ORDER BY chat_messages_fts.rank
          LIMIT ?`,
-      ).all(ftsQuery, user, user, MESSAGE_HIT_CAP) as Array<{ id: string; snippet: string | null }>
-    } catch {
+        [ftsQuery, user, user, MESSAGE_HIT_CAP],
+        { label: 'strand search' },
+      )
+    } catch (err) {
+      if (err instanceof ReadQueryTimeoutError) throw err
       // A malformed FTS expression cannot come from toFtsPrefixQuery, so this
       // is a missing/unusable index: fall through to the LIKE search below.
       rows = null
     }
   }
   if (rows === null) {
-    const likeRows = db.prepare(
+    const likeRows = await read.all<{ id: string; content: string }>(
       `SELECT cm.session_id AS id, cm.content AS content
        FROM chat_messages cm
        JOIN sessions s ON s.id = cm.session_id
@@ -123,7 +137,9 @@ export function searchStrands(
          ${archived}
        ORDER BY cm.id DESC
        LIMIT ?`,
-    ).all(`%${escapeLike(q)}%`, user, user, MESSAGE_HIT_CAP) as Array<{ id: string; content: string }>
+      [`%${escapeLike(q)}%`, user, user, MESSAGE_HIT_CAP],
+      { label: 'strand search (substring)' },
+    )
     rows = likeRows.map(row => ({ id: row.id, snippet: excerptAround(row.content, q) }))
   }
   for (const row of rows) {
@@ -134,19 +150,54 @@ export function searchStrands(
     if (snippet) snippets.set(row.id, snippet)
   }
 
-  const titleRows = db.prepare(
+  const titleRows = await read.all<{ id: string }>(
     `SELECT s.id AS id
      FROM sessions s
      WHERE s.type = 'interactive'
        AND (s.session_user = ? OR CAST(s.user_id AS TEXT) = ?)
        AND s.title LIKE ? ESCAPE '\\'
        ${archived}`,
-  ).all(user, user, `%${escapeLike(q)}%`) as Array<{ id: string }>
-  for (const row of titleRows) {
-    if (seen.has(row.id)) continue
-    seen.add(row.id)
-    ids.push(row.id)
+    [user, user, `%${escapeLike(q)}%`],
+    { label: 'strand title search' },
+  )
+  const titleIds = titleRows.map(row => row.id)
+  for (const id of titleIds) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
   }
 
-  return { ids, snippets }
+  // Second class: the query shows up in a tag or in the preview line the list
+  // renders. Only classifies the hits found above, it adds none: the check
+  // runs on exactly those ids (one JSON parameter, indexed lookup by id), not
+  // on every strand of the user, so its cost follows the hit count. CROSS
+  // JOIN pins the hit list as the outer loop; left to the planner it scans
+  // sessions and rescans json_each per row (quadratic).
+  const titled = new Set(titleIds)
+  const rest = ids.filter(id => !titled.has(id))
+  let metaIds: string[] = []
+  if (rest.length > 0) {
+    const pattern = `%${escapeLike(q)}%`
+    const metaRows = await read.all<{ id: string }>(
+      `SELECT s.id AS id
+       FROM json_each(?) hit
+       CROSS JOIN sessions s ON s.id = hit.value
+       WHERE s.type = 'interactive'
+         AND (s.session_user = ? OR CAST(s.user_id AS TEXT) = ?)
+         ${archived}
+         AND (
+           EXISTS (SELECT 1 FROM strand_tags st JOIN tags t ON t.id = st.tag_id
+                   WHERE st.strand_id = s.id AND t.name LIKE ? ESCAPE '\\')
+           OR substr((SELECT cm.content FROM chat_messages cm
+                      WHERE cm.session_id = s.id AND cm.role IN ('user', 'assistant')
+                      ORDER BY cm.id DESC LIMIT 1), 1, ?) LIKE ? ESCAPE '\\'
+         )`,
+      [JSON.stringify(rest), user, user, pattern, PREVIEW_LENGTH, pattern],
+      { label: 'strand search classes' },
+    )
+    const restSet = new Set(rest)
+    metaIds = metaRows.map(row => row.id).filter(id => restSet.has(id))
+  }
+
+  return { ids, snippets, titleIds, metaIds }
 }

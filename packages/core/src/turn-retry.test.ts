@@ -4,6 +4,7 @@ import {
   formatRetryScheduledContent,
   isAbortError,
   isRetryableTurnError,
+  isTransientCapacityError,
   loadRetryPolicy,
   retryDelayMs,
 } from './turn-retry.js'
@@ -57,6 +58,74 @@ describe('isRetryableTurnError', () => {
     ]) {
       expect(isRetryableTurnError(error), error).toBe(false)
     }
+  })
+})
+
+describe('isRetryableTurnError (507 / memory ceiling)', () => {
+  it('treats HTTP 507 and the oMLX memory-ceiling text as transient', () => {
+    for (const error of [
+      '507 Insufficient Storage',
+      '507 {"error":{"message":"Model does not fit under the dynamic memory ceiling"}}',
+      'HTTP 507: model reload in progress',
+      'OpenAI API error (507): Insufficient Storage',
+      'status code 507',
+      'Model inkling (42.1 GB) does not fit under the dynamic memory ceiling (40.0 GB)',
+      'Error: 503 Service Unavailable',
+    ]) {
+      expect(isRetryableTurnError(error), error).toBe(true)
+      expect(isTransientCapacityError(error) || error.startsWith('Error: 503'), error).toBe(true)
+    }
+  })
+
+  it('does not treat a bare 507 inside free text or other 4xx as transient', () => {
+    for (const error of [
+      '400 Bad Request: prompt has 507 tokens too many',
+      'Diagnostic reference: 507',
+      '401 Unauthorized: invalid api key',
+      '400 Bad Request',
+      '404 model not found',
+    ]) {
+      expect(isTransientCapacityError(error), error).toBe(false)
+      expect(isRetryableTurnError(error), error).toBe(false)
+    }
+  })
+
+  // Review N1: the cases the reviewer reproduced against the first regex.
+  it.each([
+    '507 tokens in prompt',
+    '400 insufficient storage for file upload',
+    'Error: invalid request, HTTP 507 in url path',
+    '400 memory ceiling of tool exceeded',
+    'HTTP 413: memory ceiling of the upload exceeded',
+    'ENOSPC: no space left on device, write',
+    'insufficient storage',
+    'Insufficient storage on volume /data',
+    'read 507 bytes from socket',
+    'Request failed: 507 tokens over the limit',
+    'Request failed: 413 memory ceiling of the upload exceeded',
+  ])('N1 false positive is not a capacity error: %s', (error) => {
+    expect(isTransientCapacityError(error)).toBe(false)
+    expect(isRetryableTurnError(error)).toBe(false)
+  })
+
+  it.each([
+    '{"status":507}',
+    '{"error":{"message":"oom"},"status":507}',
+    'Agent error: 507',
+    'error code: 507',
+    '507 insufficient storage',
+    'HTTP/1.1 507 Insufficient Storage',
+    'memory ceiling reached (status 503)',
+    // Review r2 F6.
+    'Request failed: 507',
+    'Request failed with status code 507',
+  ])('N1 false negative is now a capacity error: %s', (error) => {
+    expect(isTransientCapacityError(error)).toBe(true)
+    expect(isRetryableTurnError(error)).toBe(true)
+  })
+
+  it('a context overflow stays terminal even next to a memory-ceiling hint', () => {
+    expect(isRetryableTurnError('400 prompt is too long: 250000 tokens > 200000 maximum')).toBe(false)
   })
 })
 

@@ -134,6 +134,32 @@ describe('SessionManager threads', () => {
       expect(sm.listThreads('1', { limit: 1 }).map(t => t.title)).toEqual(['old pinned'])
     })
 
+    it('ranks search classes with one JSON binding, an id tiebreaker and unchanged SQL without a search', () => {
+      const sm = manager()
+      const ids = ['t-c', 't-a', 't-b', 't-d'].map(id => {
+        db.prepare("INSERT INTO sessions (id, source, type, session_user, agent_id, started_at, last_activity) VALUES (?, 'web', 'interactive', '1', 'coder', '2026-09-01 10:00:00', '2026-09-01 10:00:00')").run(id)
+        return id
+      })
+      const prepare = vi.spyOn(db, 'prepare')
+      // Restricted to ids: only those rows, class first, then id on equal timestamps.
+      expect(sm.listThreads('1', { ids, matchClasses: [['t-d'], ['t-b']] }).map(t => t.id))
+        .toEqual(['t-d', 't-b', 't-a', 't-c'])
+      const searchSql = prepare.mock.calls.map(call => String(call[0])).find(sql => sql.includes('json_each'))
+      expect(searchSql).toBeDefined()
+      expect(searchSql).not.toMatch(/IN \(\?/)
+      // Classes without ids only order: every other row follows, again by id.
+      expect(sm.listThreads('1', { matchClasses: [['t-c']] }).map(t => t.id)).toEqual(['t-c', 't-a', 't-b', 't-d'])
+      // An empty class list is still a search: deterministic id order.
+      expect(sm.listThreads('1', { ids: ['t-d', 't-a'], matchClasses: [] }).map(t => t.id)).toEqual(['t-a', 't-d'])
+      prepare.mockClear()
+      sm.listThreads('1', { ids: ['t-a'] })
+      const plainSql = prepare.mock.calls.map(call => String(call[0])).find(sql => sql.includes('LIMIT ? OFFSET ?'))
+      expect(plainSql).toContain('id IN (?)')
+      expect(plainSql).not.toContain('json_each')
+      expect(plainSql).toMatch(/started_at DESC\s+LIMIT/)
+      prepare.mockRestore()
+    })
+
     it('flags the thread that currently holds the (user, persona) slot as active', () => {
       const sm = manager()
       const thread = sm.createThread('1', 'coder', 'A')
@@ -473,4 +499,57 @@ describe('SessionManager threads', () => {
       expect(() => sm.activateSession('1', legacy, 'coder')).not.toThrow()
     })
   })
+  it('classes without ids are ranked through an index, not a rescan of the hit CTE per session', () => {
+    const sm = manager()
+    const insert = db.prepare("INSERT INTO sessions (id, source, type, session_user, agent_id, started_at, last_activity) VALUES (?, 'web', 'interactive', '1', 'coder', '2026-09-01', '2026-09-01')")
+    const ids = Array.from({ length: 3000 }, (_, i) => 's' + String(i).padStart(5, '0'))
+    db.transaction(() => { for (const id of ids) insert.run(id) })()
+    const prepare = vi.spyOn(db, 'prepare')
+    const rows = sm.listThreads('1', { matchClasses: [ids.slice(1500), ids.slice(0, 10)], limit: 3 })
+    expect(rows.map(t => t.id)).toEqual(['s01500', 's01501', 's01502'])
+    const call = prepare.mock.calls.find(c => String(c[0]).includes('json_each'))!
+    prepare.mockRestore()
+    const sql = String(call[0])
+    expect(sql).not.toMatch(/LEFT JOIN/)
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(JSON.stringify([]), '1', '1', 3, 0) as { detail: string }[]).map(r => r.detail)
+    expect(plan.some(d => /SCAN search_hit LEFT-JOIN/.test(d))).toBe(false)
+    expect(plan.some(d => /CORRELATED/.test(d))).toBe(false)
+    // Second page follows on without overlap; class 1 (first ten ids) after class 0.
+    expect(sm.listThreads('1', { matchClasses: [ids.slice(1500), ids.slice(0, 10)], limit: 2, offset: 1500 }).map(t => t.id)).toEqual(['s00000', 's00001'])
+  })
+  it.runIf(Boolean(process.env.REVIEW_CAPTURE))('review3: capture SQL and bindings without q for comparison with main', () => {
+    const sm = manager()
+    for (const id of ['t-z', 't-a', 't-b']) db.prepare("INSERT INTO sessions (id, source, type, session_user, agent_id, started_at, last_activity) VALUES (?, 'web', 'interactive', '1', 'coder', '2026-09-01', '2026-09-01')").run(id)
+    db.prepare("INSERT INTO tags(id,user_id,name) VALUES('tag1','1','x')").run()
+    db.prepare("INSERT INTO strand_tags(strand_id,tag_id) VALUES('t-a','tag1')").run()
+    db.prepare("INSERT INTO now_set(user_id,strand_id,rank) VALUES('1','t-z',1)").run()
+    const captured: unknown[] = []
+    const original = db.prepare.bind(db)
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      const stmt = original(sql)
+      const originalAll = stmt.all.bind(stmt)
+      stmt.all = ((...args: unknown[]) => { if (sql.includes('LIMIT ? OFFSET ?')) captured.push({sql, args}); return originalAll(...args) }) as typeof stmt.all
+      return stmt
+    }) as typeof db.prepare)
+    for (const options of [{}, {agentId:'coder', includeArchived:true, projectId:null, limit:2, offset:1}, {ids:['t-z','t-a','t-a']}, {tag:'x', ids:['t-a','t-a']}, {nowOnly:true, ids:['t-z','t-a']}, {ids:[]}]) sm.listThreads('1',options)
+    spy.mockRestore()
+    fs.writeFileSync(process.env.REVIEW_CAPTURE!, JSON.stringify(captured, null, 2))
+    expect(captured).toHaveLength(5)
+  })
+  it('review3: empty classes still have explicit id tiebreaker', () => {
+    const sm = manager()
+    for (const id of ['t-z','t-a']) db.prepare("INSERT INTO sessions (id, source, type, session_user, agent_id, started_at, last_activity) VALUES (?, 'web', 'interactive', '1', 'coder', '2026-09-01', '2026-09-01')").run(id)
+    const spy = vi.spyOn(db,'prepare')
+    expect(sm.listThreads('1',{ids:['t-z','t-a'],matchClasses:[[],[]]}).map(t=>t.id)).toEqual(['t-a','t-z'])
+    const sql = spy.mock.calls.map(c=>String(c[0])).find(s=>s.includes('LIMIT ? OFFSET ?'))!
+    expect(sql).toMatch(/ORDER BY[\s\S]*, (sessions\.)?id\s+LIMIT/)
+    spy.mockRestore()
+  })
+  it('review3: duplicate classes and ids are deduplicated and do not leak user data', () => {
+    const sm = manager()
+    for (const [id,user] of [['t-a','1'],['t-b','1'],['foreign','2']]) db.prepare("INSERT INTO sessions (id, source, type, session_user, agent_id, started_at, last_activity) VALUES (?, 'web', 'interactive', ?, 'coder', '2026-09-01', '2026-09-01')").run(id,user)
+    expect(sm.listThreads('1',{ids:['t-a','t-a','t-b','foreign'],matchClasses:[['foreign','t-b','t-b'],['t-b','t-a','t-a']]}).map(t=>t.id)).toEqual(['t-b','t-a'])
+    expect(sm.listThreads('1',{matchClasses:[['foreign','t-b','t-b'],['t-b']]}).map(t=>t.id)).toEqual(['t-b','t-a'])
+  })
+
 })

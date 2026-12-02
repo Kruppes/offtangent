@@ -183,6 +183,7 @@ describe('task policy at create_task', () => {
     seedStrand('strand-b', { providerId: 'oai-id', modelId: 'gpt-6-sol' })
     const t = tool()
     // Interleave: both turns are in flight at the same time.
+    // research/high resolves to thinking high since loop paket 1 / B2.
     const [ra, rb] = await Promise.all([
       turn.run({ sessionId: 'strand-a' }, async () => {
         await new Promise((r) => setTimeout(r, 5))
@@ -196,8 +197,8 @@ describe('task policy at create_task', () => {
     expect((rb.details as { error?: boolean }).error).toBeUndefined()
     const a = taskByName('A')!
     const b = taskByName('B')!
-    expect([a.provider, a.model, a.thinkingLevel]).toEqual(['anth', 'claude-opus-5-5', 'medium'])
-    expect([b.provider, b.model, b.thinkingLevel]).toEqual(['oai', 'gpt-6-sol', 'medium'])
+    expect([a.provider, a.model, a.thinkingLevel]).toEqual(['anth', 'claude-opus-5-5', 'high'])
+    expect([b.provider, b.model, b.thinkingLevel]).toEqual(['oai', 'gpt-6-sol', 'high'])
     expect(a.routing?.source).toBe('strand')
     expect(b.routing?.source).toBe('strand')
     // Each task session hangs below ITS strand.

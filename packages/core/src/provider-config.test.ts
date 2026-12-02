@@ -494,7 +494,9 @@ describe('streamFn injection', () => {
 
     it('strips the cache marker for every provider, including non-Anthropic ones', async () => {
       const fakeStream = vi.fn().mockResolvedValue({ ok: true })
-      const fn = buildStreamFn({}, fakeStream as never, { settings: stableSettings })
+      const fn = buildStreamFn({}, fakeStream as never, {
+        settings: stableSettings, loadRetryPolicy: () => ({ enabled: true, maxRetries: 3 }),
+      })
       const context = { systemPrompt: marked('STABLE', 'VOLATILE'), messages: [] }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await fn(ollamaModel as any, context as any, undefined as any)
@@ -502,8 +504,12 @@ describe('streamFn injection', () => {
       const [, ctx, opts] = fakeStream.mock.calls[0]!
       expect(ctx.systemPrompt).toBe('STABLE\n\nVOLATILE')
       expect(ctx.systemPrompt).not.toContain(SYSTEM_PROMPT_CACHE_MARKER)
-      // Non-Anthropic providers get no cache options at all.
-      expect(opts).toBeUndefined()
+      // Non-Anthropic providers get no cache options at all, only the
+      // transport retry options (openai-completions retries via pi-ai:
+      // budget, delay cap, retry-guard fetch).
+      expect(Object.keys(opts).sort()).toEqual(['fetch', 'maxRetries', 'maxRetryDelayMs'])
+      expect(opts).not.toHaveProperty('cacheRetention')
+      expect(opts).not.toHaveProperty('sessionId')
     })
 
     it('leaves the context identical when the prompt carries no marker', async () => {

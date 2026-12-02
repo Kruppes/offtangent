@@ -27,6 +27,7 @@ export interface StrandTaskNode {
   parentTaskId: string | null
   /** 0 for a direct task, +1 per delegation level (server hint). */
   depth: number
+  /** Has sub-tasks in the strand tree, even if this response omits them (filter or cap). */
   hasChildren: boolean
   createdAt: string
   startedAt: string | null

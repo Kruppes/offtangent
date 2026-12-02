@@ -133,6 +133,8 @@ authenticated with an OAuth2 access token minted from the service account
 | `question` | a background task is waiting for an answer | high |
 | `error` | a turn died, or a background task failed | high |
 | `feed_item` | a feed item that asked for a doorbell — today only a board published with `notify: true` | normal |
+| `mail_approval` | an outgoing email waits for approval | high |
+| `mail_approval_resolved` | that email was decided, on any channel (web, app, chat card, Telegram) | normal |
 
 A `feed_item` doorbell has no strand, so it carries the feed item (and the
 board behind it) instead of `strandId`/`sessionId`, and it uses `type` rather
@@ -149,10 +151,39 @@ It collapses per board (`collapse_key: "feed:<boardKey>"`), so two different
 boards updating inside the same window both stay visible. See
 [Boards API](./boards-api).
 
+### Mail approval doorbells
+
+An outgoing email that is held for approval rings every user (the same rule
+as the decision itself: every authenticated user may approve or reject). The
+payload names the send log entry and nothing else of the mail — no subject,
+no recipients, no body, whatever `PUSH_PREVIEW_CHARS` says:
+
+```json
+{ "type": "mail_approval", "kind": "mail_approval", "approvalId": "<send log id>",
+  "agentId": "offtangent", "persona": "offtangent", "title": "Mail approval",
+  "body": "An email is waiting for your approval",
+  "sentAt": "2026-11-19T08:00:00.000Z" }
+```
+
+Once the entry is decided, `mail_approval_resolved` follows with the same
+`approvalId` and `status` (`approved`, `rejected`, `sent` or `failed`), and the
+app withdraws the notification whatever the status. A failed send is not
+re-announced on the phone: the channel that approved shows it, and a later
+`retry()` sends no further doorbell, so a rewritten "failed" notification would
+go stale. Both share
+`collapse_key: "mail-approval:<approvalId>"` (an offline phone only gets the
+newer one) but have separate coalescing windows, so a reject within ten
+seconds of the request is not swallowed. The resolution ignores
+`PUSH_SUPPRESS_WHEN_CLIENT_ONLINE`: a dropped withdrawal would leave a stale
+notification behind.
+
+Devices registered with an `appVersion` older than 0.41.0 (or none) never get
+these two kinds; older apps would show the unknown kind as a raw label.
+
 ## Triggers and what stays silent
 
 A doorbell is sent when a turn ends, when a background task completes, fails
-or asks a question. Heartbeats, consolidation runs and loop detection never
+or asks a question, and when an outgoing email waits for (or got) a decision. Heartbeats, consolidation runs and loop detection never
 ring: the guard is the session's `type`, only `interactive` sessions qualify.
 
 Feed-only items stay silent too — with one deliberate exception: a board

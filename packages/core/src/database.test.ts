@@ -80,11 +80,11 @@ describe('database', () => {
     const dbPath = tmpDbPath()
     createLegacyDatabase(dbPath)
     const legacy = new BetterSqlite3(dbPath)
-    legacy.exec("ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'samplebot'")
+    legacy.exec("ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'writer'")
     legacy.close()
     const first = initDatabase(dbPath)
     const row = first.prepare('SELECT id, agent_id, working_mode FROM sessions').get() as { id: string, agent_id: string, working_mode: string }
-    expect(row).toMatchObject({ agent_id: 'samplebot', working_mode: 'main' })
+    expect(row).toMatchObject({ agent_id: 'writer', working_mode: 'main' })
     expect(first.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(row.id)).toEqual({ n: 2 })
     first.prepare("UPDATE sessions SET agent_id = 'main', working_mode = 'auto' WHERE id = ?").run(row.id)
     first.close()

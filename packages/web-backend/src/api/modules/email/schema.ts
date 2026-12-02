@@ -1,6 +1,7 @@
 import { EMAIL_SEND_LOG_STATUSES } from '@axiom/core'
 import type {
   CreateEmailAccountInput,
+  EmailApprovalEditInput,
   EmailProtocol,
   EmailSecurity,
   EmailSendLogStatus,
@@ -341,4 +342,93 @@ export function parseUpdateEmailAccountBody(body: unknown): ParseResult<UpdateEm
   if (failure) return failure
 
   return { ok: true, value: out }
+}
+
+export interface EmailSendLogEditBody {
+  revision: number
+  changes: EmailApprovalEditInput
+}
+
+const MAX_EDIT_RECIPIENTS = 100
+const MAX_EDIT_SUBJECT = 998
+const MAX_EDIT_BODY = 1_000_000
+
+function parseRecipientField(value: unknown, field: string): ParseResult<string[] | undefined> {
+  if (value === undefined) return { ok: true, value: undefined }
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
+    return { ok: false, error: `${field} must be an array of strings` }
+  }
+  if (value.length > MAX_EDIT_RECIPIENTS) return { ok: false, error: `${field} has too many recipients` }
+  return { ok: true, value: value as string[] }
+}
+
+/** Body of `PATCH /sent-log/:id`. Address syntax and policy are checked by the approval service. */
+export function parseEmailSendLogEditBody(body: unknown): ParseResult<EmailSendLogEditBody> {
+  const b = toRecord(body)
+  if (typeof b.revision !== 'number' || !Number.isInteger(b.revision) || b.revision < 0) {
+    return { ok: false, error: 'revision must be the non-negative integer revision the edit is based on' }
+  }
+
+  const changes: EmailApprovalEditInput = {}
+  for (const field of ['to', 'cc', 'bcc'] as const) {
+    const parsed = parseRecipientField(b[field], field)
+    if (!parsed.ok) return parsed
+    if (parsed.value !== undefined) changes[field] = parsed.value
+  }
+  if (b.subject !== undefined) {
+    if (typeof b.subject !== 'string' || b.subject.length > MAX_EDIT_SUBJECT) {
+      return { ok: false, error: 'subject must be a string of at most 998 characters' }
+    }
+    changes.subject = b.subject
+  }
+  if (b.bodyText !== undefined) {
+    if (typeof b.bodyText !== 'string' || b.bodyText.length > MAX_EDIT_BODY) {
+      return { ok: false, error: 'bodyText must be a string of at most 1,000,000 characters' }
+    }
+    changes.bodyText = b.bodyText
+  }
+  if (b.removeAttachments !== undefined) {
+    const raw = b.removeAttachments
+    if (!Array.isArray(raw) || !raw.every(item => typeof item === 'number' && Number.isInteger(item) && item >= 0)) {
+      return { ok: false, error: 'removeAttachments must be an array of attachment indexes' }
+    }
+    changes.removeAttachments = raw as number[]
+  }
+
+  return { ok: true, value: { revision: b.revision, changes } }
+}
+
+/** Optional body of `POST /sent-log/:id/approve`: the revision the decider saw. */
+export function parseEmailApproveBody(body: unknown): ParseResult<{ expectedRevision?: number }> {
+  const b = toRecord(body)
+  if (b.revision === undefined || b.revision === null) return { ok: true, value: {} }
+  if (typeof b.revision !== 'number' || !Number.isInteger(b.revision) || b.revision < 0) {
+    return { ok: false, error: 'revision must be a non-negative integer' }
+  }
+  return { ok: true, value: { expectedRevision: b.revision } }
+}
+
+/**
+ * Optional body of `POST /sent-log/:id/retry`. `confirmUncertain: true` means
+ * the decider was warned that the earlier attempt may already be out (H4,
+ * code `outcome_unknown`) and wants to send anyway. It must name the attempt
+ * the warning was about: `expectedAttemptId` = the entry's `sendAttemptId`
+ * as shown (string, or null for an entry without one). A confirmation without
+ * it is refused, so it can never be applied to a newer attempt.
+ */
+export function parseEmailRetryBody(
+  body: unknown,
+): ParseResult<{ confirmUncertain?: boolean; expectedAttemptId?: string | null }> {
+  const b = toRecord(body)
+  if (b.confirmUncertain === undefined || b.confirmUncertain === null) return { ok: true, value: {} }
+  if (typeof b.confirmUncertain !== 'boolean') return { ok: false, error: 'confirmUncertain must be a boolean' }
+  if (!b.confirmUncertain) return { ok: true, value: { confirmUncertain: false } }
+  if (!('expectedAttemptId' in b)) {
+    return { ok: false, error: 'confirmUncertain requires expectedAttemptId (the sendAttemptId of the entry that was shown)' }
+  }
+  const expected = b.expectedAttemptId
+  if (expected !== null && (typeof expected !== 'string' || expected.length === 0 || expected.length > 200)) {
+    return { ok: false, error: 'expectedAttemptId must be a non-empty string or null' }
+  }
+  return { ok: true, value: { confirmUncertain: true, expectedAttemptId: expected as string | null } }
 }

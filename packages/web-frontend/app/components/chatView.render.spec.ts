@@ -709,6 +709,13 @@ describe('ChatView: interaction blocks and actions', () => {
     expect(textOf(root)).toContain('Retrying now')
     expect(buttonWithText(root, 'chat.turnErrorRetry')).toBeUndefined()
   })
+
+  it('labels a safety-filter refusal with its own header', async () => {
+    history = [row(1, 'user', 'q'), row(2, 'system', 'Refusal notice', { metadata: JSON.stringify({ kind: 'turn_error', cause: 'refusal', error: 'Refusal notice', attempts: 0, retryable: false, occurredAt: '2026-01-01T00:00:00.000Z' }) })]
+    const { root } = await mountChat()
+    expect(textOf(root)).toContain('chat.turnErrorRefusal')
+    expect(textOf(root)).toContain('Refusal notice')
+  })
 })
 
 describe('ChatView: artifacts and attachments', () => {

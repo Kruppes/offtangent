@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { EXTERNAL_SHORTCUT_HINTS, RESERVED_BROWSER_COMBOS, SHORTCUT_BINDINGS, displayKeys, helpSections, isEditableElement, isMacPlatform, resolveShortcut, stepIndex, type KeyLike } from './shortcuts'
+import { readFileSync } from 'node:fs'
+import { ESCAPE_LAYER_SELECTOR, EXTERNAL_SHORTCUT_HINTS, escapeOwnedByInnerControl, RESERVED_BROWSER_COMBOS, SHORTCUT_BINDINGS, displayKeys, helpSections, isEditableElement, isMacPlatform, resolveShortcut, stepIndex, type KeyLike } from './shortcuts'
 
 const key = (k: string, mods: Partial<KeyLike> = {}): KeyLike => ({ key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods })
 const idle = { editable: false, overlayOpen: false }
@@ -99,5 +100,47 @@ describe('help overlay sections', () => {
     expect(isMacPlatform({ platform: 'Linux x86_64' })).toBe(false)
     expect(isMacPlatform({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' })).toBe(true)
     expect(isMacPlatform(undefined)).toBe(false)
+  })
+})
+
+describe('escapeOwnedByInnerControl (Esc priority of inner controls, W3 review)', () => {
+  const input = { tagName: 'INPUT', type: 'text' }
+  const button = { tagName: 'BUTTON' }
+  const doc = (active: unknown, openLayer: string | null) => ({
+    activeElement: active,
+    querySelector: (selector: string) => (openLayer && selector === ESCAPE_LAYER_SELECTOR ? { openLayer } : null),
+  })
+
+  it('leaves Esc to a field being edited (title rename)', () => {
+    expect(escapeOwnedByInnerControl({ target: input }, doc(input, null))).toBe(true)
+    expect(escapeOwnedByInnerControl({ target: { tagName: 'BODY' } }, doc(input, null))).toBe(true)
+    expect(escapeOwnedByInnerControl({ target: { isContentEditable: true } }, doc(null, null))).toBe(true)
+  })
+  it('leaves Esc to an open dialog, sheet, menu or list box (model picker, context sheet)', () => {
+    expect(escapeOwnedByInnerControl({ target: button }, doc(button, 'dialog'))).toBe(true)
+  })
+  it('gives Esc to the page on free space', () => {
+    expect(escapeOwnedByInnerControl({ target: button }, doc(button, null))).toBe(false)
+    expect(escapeOwnedByInnerControl({ target: { tagName: 'BODY' } }, doc({ tagName: 'BODY' }, null))).toBe(false)
+    expect(escapeOwnedByInnerControl({ target: button }, null)).toBe(false)
+  })
+  it('covers open Reka layers and the modal drawers of the shell', () => {
+    for (const part of ['[role="dialog"][data-state="open"]', '[role="alertdialog"][data-state="open"]', '[role="menu"][data-state="open"]', '[role="listbox"][data-state="open"]', '[aria-modal="true"]']) {
+      expect(ESCAPE_LAYER_SELECTOR).toContain(part)
+    }
+  })
+  it('is checked by both Esc handlers that leave the canvas, before they act', () => {
+    const page = readFileSync(new URL('../pages/strands/[id].vue', import.meta.url), 'utf8')
+    const pageHandler = page.slice(page.indexOf("onShortcut('dismiss'"), page.indexOf('backToHistory()', page.indexOf("onShortcut('dismiss'")))
+    expect(pageHandler).toMatch(/if \(escapeOwnedByInnerControl\(event\)\) return false/)
+    const canvas = readFileSync(new URL('../components/StrandCanvas.vue', import.meta.url), 'utf8')
+    const canvasHandler = canvas.slice(canvas.indexOf("onShortcut('dismiss'"), canvas.indexOf('close()', canvas.indexOf("onShortcut('dismiss'")))
+    expect(canvasHandler).toMatch(/if \(escapeOwnedByInnerControl\(event\)\) return false/)
+  })
+  it('lets Esc in the strand edit form cancel the rename and consume the key', () => {
+    const header = readFileSync(new URL('../features/strands/StrandDetailHeader.vue', import.meta.url), 'utf8')
+    expect(header).toMatch(/<form v-if="editing"[^>]*@keydown\.esc="cancelEdit"/)
+    const cancel = header.slice(header.indexOf('function cancelEdit('), header.indexOf('async function mutate('))
+    expect(cancel).toMatch(/event\.preventDefault\(\)[\s\S]*editing\.value = false[\s\S]*titleButton\.value\?\.focus\(\)/)
   })
 })

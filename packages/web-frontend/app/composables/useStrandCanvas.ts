@@ -73,6 +73,12 @@ export interface StrandCanvasState {
   unseen: Ref<string[]>
   /** True while at least one view has an unseen revision. */
   hasUnseen: Ref<boolean>
+  /**
+   * Counts explicit `open` calls (a canvas link in the history, a document
+   * tab). A host that shows the canvas as its own view watches it to switch
+   * there even when the same view is opened again.
+   */
+  openRequests: Ref<number>
   open: (viewKey: string, revision?: number) => void
   close: () => void
   setViews: (views: StrandView[]) => void
@@ -84,6 +90,7 @@ export function createStrandCanvasState(strandId: () => string | null): StrandCa
   const openViewKey = ref<string | null>(null)
   const openRevision = ref<number | null>(null)
   const unseen = ref<string[]>([])
+  const openRequests = ref(0)
 
   function setViews(next: StrandView[]): void {
     views.value = next
@@ -101,6 +108,7 @@ export function createStrandCanvasState(strandId: () => string | null): StrandCa
     const view = views.value.find(candidate => candidate.viewKey === viewKey)
     openRevision.value = revision ?? view?.latestRevision ?? null
     unseen.value = unseen.value.filter(key => key !== viewKey)
+    openRequests.value += 1
   }
 
   function close(): void {
@@ -164,6 +172,7 @@ export function createStrandCanvasState(strandId: () => string | null): StrandCa
     openRevision,
     unseen,
     hasUnseen: computed(() => unseen.value.length > 0) as unknown as Ref<boolean>,
+    openRequests,
     open,
     close,
     setViews,

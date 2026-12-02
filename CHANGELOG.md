@@ -2,6 +2,59 @@
 
 Notable behavior changes. Newest first.
 
+## Unreleased — fix/publish-squash
+
+### Goal-mode check approvals
+
+- Check definitions now expect `approved_by: "operator"` (`GOAL_CHECK_APPROVER`); `scripts/goal-check-admin.mjs approve` stamps this value. Definitions approved with the previous value fail validation and must be approved again (none existed at the time of the change).
+
+## 0.32.1 — 2026-11-30
+
+Fix release on top of 0.32.0: merge of `fix/read-file-vision` (ee202b88, 56cd31ff). No DB migration, no config change required.
+
+### read_file: images reach the model
+
+- `read_file` on a PNG, JPEG, GIF or WebP file returns a short text header plus the image itself, instead of only a "binary file" note. The format is detected from magic bytes; SVG stays text. Images above 1600 px or 3.5 MB are downscaled with Pillow (`python3-pil` is now baked into the image).
+- Same behavior in chat, personas and background tasks (all share the same tool set and context transform).
+- Models without image input get a labelled description instead: `[Bildbeschreibung durch <modell>, nicht das Original]`, produced by a local Ollama vision model (default `qwen3.8:27b-mlx`; `settings.json` `vision.fallbackModel` / `vision.fallbackBaseUrl`, env `OFFTANGENT_VISION_FALLBACK_MODEL` / `OFFTANGENT_VISION_FALLBACK_URL`). A non-local fallback is only used with `vision.allowRemoteFallback`, and never for a conversation running on a local model. Descriptions are cached by image hash; time budget, backoff and dedupe keep a turn from stalling.
+- Vision support counts only when verified (settings override, Ollama `/api/show` capability, live model list, catalog); the generic `['text','image']` default no longer counts as proof.
+- The newest 6 images stay in context; base64 image data is stripped before chat messages and the tool-call log are persisted.
+
+## 0.32.0 — 2026-11-29
+
+Release of main with the server-side strand search (0804ab63), the strand view (`feat/web-strand-view`, 12f39175, live since 24.11.) and the web search field (`fix/strand-search-field`, 25bebe57). No DB migration.
+
+### Strand search: ranked on the server before paging
+
+- `GET /api/strands?q=` orders hits by class before `LIMIT/OFFSET`: title hits first, then hits in a tag name or the visible preview, then content hits. Inside a class pinned strands and latest activity come first; ties break by id, so pages stay disjoint. Before, the hits were sorted in inbox order, and with hundreds of message hits a title hit could fall off the first page.
+- The hit ids are bound as one JSON parameter (`json_each`), the class lookup only checks the hit ids (`CROSS JOIN`) instead of all sessions, and `matchClasses` without ids no longer joins the CTE quadratically. Class order also holds under `now=1`.
+- Without `q` the list is unchanged.
+
+### Strand view with History and Canvas tabs (web)
+
+- Labelled History/Canvas tabs at the strand title (roving tabindex, arrow keys, Ctrl+J, Esc).
+- An inline canvas link opens the exact document and replaces history and composer (no split). Going back keeps the draft and the reading position.
+- Compact one-row head; persona, mode, model, project, tags, lineage and actions sit under Details.
+- Once a strand is open, the strand list becomes a 304 px drawer.
+- Open questions, errors and running turns stay visible while the canvas covers the history (attention banner in the canvas, marker on the History tab).
+- Esc closes inner dialogs, sheets and the rename first, before it leaves the canvas.
+
+### Strand list search field (web)
+
+- Search text, filters and sort come from one desired state. All controls and links read from it, and a single helper builds every navigation: debounce only for the text, push when a search starts or is cleared, replace otherwise.
+- The list never navigates on its own. Echoes of its own navigations and outdated own targets are ignored; every other route change counts as external and is taken over. A guard-aborted own navigation resets the field to the URL.
+- Field and request read the same normalization of `q`: trimmed, at most 200 characters, under 2 characters no search; for a repeated key the first value counts. Project scope (`project_id`) is kept.
+- Open own navigations are tracked until they settle, with no count cap (a cap could evict an unread echo and reset the field).
+
+## Unreleased — feat/push-mail-approval
+
+### Push when an outgoing email waits for approval
+
+- New doorbell kinds `mail_approval` (high priority) and `mail_approval_resolved` (normal). Fired from the existing approval boundary (`registerEmailApprovalNotifier`), so a decision on any channel (web, app, chat card, Telegram) withdraws the notification. Approval logic, allowlist and Telegram are unchanged.
+- Payload: `approvalId`, neutral title/body, `sentAt`, and on resolution `status`. No subject, recipients or body, independent of `PUSH_PREVIEW_CHARS`.
+- Recipients: every user (same rule as who may decide). Devices with `appVersion` below 0.41.0 or unknown are skipped.
+- Request and resolution share the FCM collapse key `mail-approval:<id>` but have separate coalescing windows; the resolution ignores `PUSH_SUPPRESS_WHEN_CLIENT_ONLINE`.
+
 ## Unreleased — feat/kimi-live-models
 
 ### Kimi Code: live model list from `/coding/v1/models`

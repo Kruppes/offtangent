@@ -114,6 +114,7 @@
     "sessionSummary": "Sitzungszusammenfassung",
     "thinking": "Überlegung",
     "turnError": "Anfrage fehlgeschlagen",
+    "turnErrorRefusal": "Vom Sicherheitsfilter des Anbieters abgelehnt",
     "turnErrorRetried": "{count}× wiederholt",
     "turnErrorRetry": "Erneut versuchen",
     "scrollToBottom": "Nach unten scrollen",
@@ -1664,7 +1665,28 @@
       "approvedBy": "Freigegeben von {user}",
       "rejectedBy": "Abgelehnt von {user}",
       "staleSending": "Seit über 15 Minuten im Versand — Ergebnis unbekannt. Postfach beim Empfänger bzw. den Gesendet-Ordner prüfen, nicht blind erneut senden.",
-      "listLabel": "Gesendete E-Mails"
+      "listLabel": "Gesendete E-Mails",
+      "edit": {
+        "start": "Bearbeiten",
+        "save": "Änderungen speichern",
+        "open": "Öffnen",
+        "removeAttachment": "Entfernen",
+        "keepAttachment": "Behalten",
+        "attachmentRemoved": "Wird entfernt",
+        "recipientHint": "Mehrere Adressen mit Komma trennen. Beim Speichern wird die Allowlist des Kontos erneut geprüft; gesendet wird erst mit „Freigeben“.",
+        "htmlDropped": "Wird der Text geändert, entfällt die HTML-Fassung des Agenten; gesendet wird dann nur der Text.",
+        "notFrozen": "Vor der Anhang-Sicherung gehalten — keine Vorschau, kein Prüfwert.",
+        "revision": "{count}× bearbeitet vor der Freigabe"
+      },
+      "uncertain": {
+        "short": "Versand unklar – evtl. schon verschickt",
+        "check": "Prüfen",
+        "title": "Versand unklar",
+        "body": "Der Versand brach ab, nachdem die Mail an den Mailserver übergeben wurde. Sie ist möglicherweise schon beim Empfänger. Bitte zuerst im Gesendet-Ordner des Kontos prüfen (im Zweifel beim Empfänger nachfragen). Erneutes Senden kann eine doppelte Mail erzeugen.",
+        "messageId": "Message-ID zum Suchen",
+        "confirm": "Ich habe den Gesendet-Ordner geprüft und will die Mail trotzdem erneut senden.",
+        "retry": "Trotzdem erneut senden"
+      }
     },
     "sentLogSubtitle": "Vom Agenten gesendete oder zur Freigabe vorgemerkte Mails."
   },
@@ -2988,5 +3010,22 @@
     },
     "infoEco": "Was macht Eco?",
     "infoCw": "Details zum Kontextfenster"
+  },
+  "strandView": {
+    "history": "Verlauf",
+    "canvas": "Canvas",
+    "modes": "Ansicht des Strands",
+    "details": "Details",
+    "openList": "Strandliste öffnen",
+    "closeList": "Strandliste schließen",
+    "canvasEmpty": "Noch keine Canvas-Ansicht in diesem Strand",
+    "canvasCount": "{count} Ansicht | {count} Ansichten",
+    "documents": "Canvas-Dokumente",
+    "backToHistory": "Zurück zum Verlauf",
+    "attentionQuestion": "Im Verlauf wartet eine Frage auf dich",
+    "attentionError": "Im Verlauf ist ein Fehler aufgetreten",
+    "attentionRunning": "Antwort läuft im Verlauf",
+    "showInHistory": "Im Verlauf ansehen",
+    "newRevision": "neu"
   }
 }

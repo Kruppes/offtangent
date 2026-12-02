@@ -77,7 +77,8 @@ export function parseTurnErrorMetadata(raw: string | null | undefined): TurnErro
  * and what a history reload shows verbatim.
  */
 export function formatTurnErrorContent(info: TurnErrorInfo): string {
-  if (info.cause === 'agent_unavailable') return `\u274C ${info.error}`
+  // Both carry a fixed, self-explanatory notice; "Provider error:" would add nothing.
+  if (info.cause === 'agent_unavailable' || info.cause === 'refusal') return `\u274C ${info.error}`
   if (info.attempts > 0) {
     const retries = info.attempts === 1 ? 'retry' : 'retries'
     return `\u274C Provider error after ${info.attempts} ${retries}: ${info.error}`

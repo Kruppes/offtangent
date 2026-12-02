@@ -206,6 +206,51 @@ describe('shared strand list', () => {
       vi.useRealTimers()
     }
   })
+  it('keeps letters typed while its own debounced navigation is still settling, but follows an outside change', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const route = Vue.reactive({ query: {} as Record<string, string> })
+      // The router settles asynchronously, so the route echoes `q` only after
+      // the user has already typed on.
+      const pending: Array<() => void> = []
+      const navigate = vi.fn(({ query }) => new Promise<void>((resolve) => { pending.push(() => { route.query = query; resolve() }) }))
+      vi.stubGlobal('useRoute', () => route)
+      vi.stubGlobal('useRouter', () => ({ replace: navigate, push: navigate }))
+      vi.stubGlobal('useI18n', () => ({ locale: Vue.ref('en') }))
+      const fetch = setupFetch()
+      vi.stubGlobal('fetch', fetch)
+      fetch.mockImplementation(async url => new Response(String(url).includes('/api/projects') ? '{"projects":[]}' : '{"strands":[]}'))
+      const { root } = mount(List); await flush()
+      const input = () => all(root).find(n => n.props['data-testid'] === 'strand-search')!
+      const type = (value: string) => (input().props.onInput as (e: unknown) => void)({ target: { value } })
+
+      type('ab'); await flush()
+      vi.advanceTimersByTime(250); await flush()
+      expect(navigate).toHaveBeenLastCalledWith({ query: { q: 'ab' } })
+      type('abc'); await flush()
+      vi.advanceTimersByTime(250); await flush()
+      expect(navigate).toHaveBeenLastCalledWith({ query: { q: 'abc' } })
+      type('abcd'); await flush()
+      // The echoes of the own navigations arrive, oldest first.
+      pending.shift()!(); await flush()
+      expect(input().props.value).toBe('abcd')
+      pending.shift()!(); await flush()
+      expect(input().props.value).toBe('abcd')
+      vi.advanceTimersByTime(250); await flush()
+      expect(navigate).toHaveBeenLastCalledWith({ query: { q: 'abcd' } })
+      pending.shift()!(); await flush()
+      expect(route.query.q).toBe('abcd')
+      expect(input().props.value).toBe('abcd')
+
+      // Back button / link: the URL changes from outside, the field follows.
+      route.query = { q: 'ab' }; await flush()
+      expect(input().props.value).toBe('ab')
+      vi.advanceTimersByTime(250); await flush()
+      expect(navigate).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('restores the search field from the URL', async () => {
     const { fetch, route } = setup()
     route.query = { q: 'needle' }

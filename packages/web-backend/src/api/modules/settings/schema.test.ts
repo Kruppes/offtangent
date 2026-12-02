@@ -199,6 +199,21 @@ describe('settings schema', () => {
     expect(settingsRaw.retry).toEqual({ enabled: false, maxRetries: 0, baseDelayMs: 500 })
   })
 
+  it('validates, stores and clears the optional retry.taskTransportRetries', () => {
+    const settingsRaw: Record<string, unknown> = { retry: { enabled: true, maxRetries: 3, baseDelayMs: 2000 } }
+
+    expect(mergeRetry({ retry: { taskTransportRetries: 5 } }, settingsRaw)).toEqual({
+      error: 'retry.taskTransportRetries must be an integer 0-4',
+      changed: false,
+    })
+    expect(mergeRetry({ retry: { taskTransportRetries: 1.5 } }, settingsRaw).error).toContain('retry.taskTransportRetries')
+    expect(mergeRetry({ retry: { taskTransportRetries: 4 } }, settingsRaw)).toEqual({ error: null, changed: true })
+    expect(settingsRaw.retry).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000, taskTransportRetries: 4 })
+    // null clears it back to the provider-dependent default.
+    expect(mergeRetry({ retry: { taskTransportRetries: null } }, settingsRaw)).toEqual({ error: null, changed: true })
+    expect(settingsRaw.retry).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000 })
+  })
+
   it('leaves watchdog and retry untouched when the payload omits them', () => {
     const settingsRaw: Record<string, unknown> = {}
 
@@ -267,6 +282,46 @@ describe('settings schema', () => {
       error: null,
     })
     expect((settingsRaw.tasks as Record<string, unknown>).backgroundThinkingLevel).toBe('medium')
+  })
+
+  it('validates tasks.goal and refuses an evaluator provider override (Spec v2 §5)', () => {
+    const settingsRaw: Record<string, unknown> = {}
+
+    expect(mergeTasks({ tasks: { goal: { evaluatorProviderId: 'openai-main' } } }, settingsRaw).error).toMatch(/not supported/)
+    expect(mergeTasks({ tasks: { goal: { privateEvaluation: 'cloud' } } }, settingsRaw).error).toMatch(/must be one of/)
+    expect(mergeTasks({ tasks: { goal: 'redacted' } }, settingsRaw)).toEqual({ error: 'tasks.goal must be an object' })
+    expect(settingsRaw.tasks).toBeUndefined()
+
+    expect(mergeTasks({ tasks: { goal: { privateEvaluation: 'local_only' } } }, settingsRaw)).toEqual({ error: null })
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ privateEvaluation: 'local_only' })
+  })
+
+  it('validates and stores the tasks.goal default overrides; null clears one', () => {
+    const settingsRaw: Record<string, unknown> = {}
+
+    expect(mergeTasks({ tasks: { goal: { defaultBudgetUsd: 0 } } }, settingsRaw).error).toMatch(/defaultBudgetUsd must be a positive number/)
+    expect(mergeTasks({ tasks: { goal: { defaultBudgetUsdCron: '5' } } }, settingsRaw).error).toMatch(/defaultBudgetUsdCron must be a positive number/)
+    expect(mergeTasks({ tasks: { goal: { defaultMaxRounds: 6 } } }, settingsRaw).error).toMatch(/defaultMaxRounds must be an integer 1–5/)
+    expect(mergeTasks({ tasks: { goal: { defaultMaxRounds: 2.5 } } }, settingsRaw).error).toMatch(/defaultMaxRounds/)
+    expect(settingsRaw.tasks).toBeUndefined()
+
+    expect(mergeTasks({ tasks: { goal: { defaultBudgetUsd: 4, defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2 } } }, settingsRaw)).toEqual({ error: null })
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ defaultBudgetUsd: 4, defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2 })
+
+    // A failing patch leaves the stored overrides untouched.
+    expect(mergeTasks({ tasks: { goal: { privateEvaluation: 'local_only', defaultMaxRounds: 9 } } }, settingsRaw).error).toMatch(/defaultMaxRounds/)
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ defaultBudgetUsd: 4, defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2 })
+
+    expect(mergeTasks({ tasks: { goal: { defaultBudgetUsd: null } } }, settingsRaw)).toEqual({ error: null })
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2 })
+
+    // §10 Slots: pool size for checks + evaluator, integer 1–8, null clears.
+    expect(mergeTasks({ tasks: { goal: { maxConcurrentChecks: 0 } } }, settingsRaw).error).toMatch(/maxConcurrentChecks must be an integer 1–8/)
+    expect(mergeTasks({ tasks: { goal: { maxConcurrentChecks: 9 } } }, settingsRaw).error).toMatch(/maxConcurrentChecks/)
+    expect(mergeTasks({ tasks: { goal: { maxConcurrentChecks: 2 } } }, settingsRaw)).toEqual({ error: null })
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2, maxConcurrentChecks: 2 })
+    expect(mergeTasks({ tasks: { goal: { maxConcurrentChecks: null } } }, settingsRaw)).toEqual({ error: null })
+    expect((settingsRaw.tasks as Record<string, unknown>).goal).toEqual({ defaultBudgetUsdCron: 2.5, defaultMaxRounds: 2 })
   })
 
   it('validates offtangent.nowSetMax against its range', () => {

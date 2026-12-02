@@ -68,7 +68,7 @@
 
     <ChatComposer v-if="!sessionError" />
   </div>
-    <StrandCanvas :strand-id="boundSessionId" />
+    <StrandCanvas v-if="canvasPlacement !== 'external'" :strand-id="boundSessionId" />
   </div>
 </template>
 
@@ -110,6 +110,12 @@ import ChatComposer from './chat/ChatComposer.vue'
 const props = defineProps<{
   threadSessionId?: string | null
   threadAgentId?: string | null
+  /**
+   * `side`: the canvas is a side panel / slide-over next to the chat (legacy
+   * chat). `external`: the host page shows the canvas as its own view instead
+   * of the history (strand view), so no canvas chrome is drawn here.
+   */
+  canvasPlacement?: 'side' | 'external'
 }>()
 
 defineEmits<{ back: [] }>()

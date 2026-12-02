@@ -4,7 +4,7 @@ The Cronjobs page is where you manage everything that runs on a schedule — dai
 
 > **Admin only.** Regular users don't see this page.
 
-> **What is a cronjob?** This page is about *operating* cronjobs. For the architecture — how the scheduler works, the 5-field cron grammar, auto-disable for one-shot patterns, the 55-second deduplication cooldown, the 5-second past-due grace, and why reminders are a separate tool — see [Tasks & Cronjobs concept](../concepts/tasks-and-cronjobs).
+> **What is a cronjob?** This page is about *operating* cronjobs. For the architecture — how the scheduler works, the 5-field cron grammar, auto-disable for one-shot patterns, the 55-second deduplication cooldown, the catch-up of missed slots, and why reminders are a separate tool — see [Tasks & Cronjobs concept](../concepts/tasks-and-cronjobs).
 
 ![Screenshot of the Offtangent Cronjobs list](../assets/screenshot-cronjobs.png)
 

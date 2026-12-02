@@ -168,10 +168,13 @@ socket emits two frames with identical payload:
 ChatEventBus, so every other connection of the user (second tab, phone) sees
 the wait too. `position` is 1-based and only sent from 2 upwards — position 1
 means the turn starts immediately. `blockedBy` is the turn that has to finish
-first; `title` is null when the strand has no title. Since 2026-09-19 queues
-are **per persona**: a running turn of `coder` no longer delays a turn of `main`
-(a global concurrency limit, `AXIOM_TURN_CONCURRENCY`, default 3, still caps
-how many turns run at once).
+first; `title` is null when the strand has no title. Since 2026-11-22 queues
+are **per strand**: turns of one strand run strictly one after another, while
+two strands (of the same persona or of different personas) run side by side.
+A global concurrency limit, `AXIOM_TURN_CONCURRENCY` (default 3), still caps
+how many turns run at once. A turn that does not name its strand (no explicit
+session id) is a barrier for the whole persona: it waits for every running
+strand of that persona, and strand turns started after it wait for it.
 
 ## Reading a thread
 

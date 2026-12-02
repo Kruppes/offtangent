@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import type { Database, TaskRuntimeScheduleBoundary } from '@axiom/core'
-import { ScheduledTaskStore, validateCronExpression, cronToHumanReadable, loadSkills, listAgentSkills } from '@axiom/core'
+import { ScheduledTaskStore, validateCronExpression, validateCatchupWindowMinutes, cronToHumanReadable, loadSkills, listAgentSkills } from '@axiom/core'
 import { jwtMiddleware } from '../auth.js'
 import type { AuthenticatedRequest } from '../auth.js'
 
@@ -94,7 +94,8 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
    */
   router.post('/', (req: AuthenticatedRequest, res) => {
     try {
-      const { name, prompt, schedule, actionType, provider, enabled, attachedSkills } = req.body as {
+      const { name, prompt, schedule, actionType, provider, enabled, attachedSkills, catchupWindowMinutes } = req.body as {
+        catchupWindowMinutes?: number | null
         name?: string
         prompt?: string
         schedule?: string
@@ -113,6 +114,13 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
       const validationError = validateCronExpression(schedule)
       if (validationError) {
         res.status(400).json({ error: `Invalid cron expression: ${validationError}` })
+        return
+      }
+
+      // Catch-up window (plan scheduler-catchup): null/absent = default.
+      const catchupError = validateCatchupWindowMinutes(catchupWindowMinutes)
+      if (catchupError) {
+        res.status(400).json({ error: catchupError })
         return
       }
 
@@ -142,6 +150,7 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
             provider: provider || undefined,
             enabled: enabled !== undefined ? enabled : true,
             attachedSkills: normalizedAttachedSkills,
+            catchupWindowMinutes: catchupWindowMinutes ?? null,
           })
         : store.create({
             name,
@@ -151,6 +160,7 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
             provider: provider || undefined,
             enabled: enabled !== undefined ? enabled : true,
             attachedSkills: normalizedAttachedSkills,
+            catchupWindowMinutes: catchupWindowMinutes ?? null,
           })
 
       // Register with scheduler boundary when available
@@ -183,7 +193,8 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
         return
       }
 
-      const { name, prompt, schedule, actionType, provider, enabled, toolsOverride, skillsOverride, systemPromptOverride, attachedSkills } = req.body as {
+      const { name, prompt, schedule, actionType, provider, enabled, toolsOverride, skillsOverride, systemPromptOverride, attachedSkills, catchupWindowMinutes } = req.body as {
+        catchupWindowMinutes?: number | null
         name?: string
         prompt?: string
         schedule?: string
@@ -203,6 +214,13 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
           res.status(400).json({ error: `Invalid cron expression: ${validationError}` })
           return
         }
+      }
+
+      // Catch-up window: absent = unchanged, null = back to the default.
+      const catchupError = validateCatchupWindowMinutes(catchupWindowMinutes)
+      if (catchupError) {
+        res.status(400).json({ error: catchupError })
+        return
       }
 
       // Validate override JSON formats
@@ -265,6 +283,7 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
             skillsOverride: skillsOverride !== undefined ? skillsOverride : undefined,
             systemPromptOverride: systemPromptOverride !== undefined ? systemPromptOverride : undefined,
             attachedSkills: attachedSkillsUpdate,
+            catchupWindowMinutes,
           })
         : store.update(id, {
             name,
@@ -277,6 +296,7 @@ export function createCronjobsRouter(options: CronjobsRouterOptions): Router {
             skillsOverride: skillsOverride !== undefined ? skillsOverride : undefined,
             systemPromptOverride: systemPromptOverride !== undefined ? systemPromptOverride : undefined,
             attachedSkills: attachedSkillsUpdate,
+            catchupWindowMinutes,
           })
 
       if (!updated) {

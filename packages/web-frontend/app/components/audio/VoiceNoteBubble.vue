@@ -28,7 +28,12 @@ const props = withDefaults(defineProps<{
   kind: 'assistant' | 'dictation' | 'file'
   /** Visible title; defaults to the kind's label. */
   name?: string
-}>(), { seconds: 0, name: '' })
+  /**
+   * `url` already carries its own short-lived link token (held mail
+   * attachments): play it as is, never append the access JWT.
+   */
+  signed?: boolean
+}>(), { seconds: 0, name: '', signed: false })
 
 const { t } = useI18n()
 const config = useRuntimeConfig()
@@ -37,6 +42,6 @@ const clipId = computed(() => `upload:${props.url}`)
 const title = computed(() => props.name || t(`w4b.voice.${props.kind}`))
 /** Resolved at play time so a refreshed token is used. */
 function resolve(): string {
-  return uploadSrc(String(config.public.apiBase ?? ''), props.url, getAccessToken())
+  return uploadSrc(String(config.public.apiBase ?? ''), props.url, props.signed ? null : getAccessToken())
 }
 </script>

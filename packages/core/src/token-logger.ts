@@ -1,4 +1,5 @@
 import type { Database } from './database.js'
+import { readDbFor } from './db-read-pool.js'
 import { activeStrandTurnId, billingForProvider, type BillingKind } from './strand-turns.js'
 import { NON_WORK_TOOL_NAMES } from './tool-names.js'
 
@@ -209,6 +210,12 @@ export interface ToolCallQueryOptions {
    *   'task' | 'heartbeat' | 'consolidation' | 'loop_detection')
    */
   sessionType?: 'main' | 'task'
+  /**
+   * Return at most this many characters (plus one, so a caller can tell the
+   * text was longer) of `input` and `output`. List views set it: a full row
+   * can be megabytes.
+   */
+  previewChars?: number
   /** @deprecated use `sessionType`. Kept for backward compatibility. */
   sourceFilter?: 'main' | 'task'
 }
@@ -270,7 +277,7 @@ export function getToolCalls(db: Database, options?: {
 /**
  * Query tool calls with pagination, full-text search, and date range
  */
-export function queryToolCalls(db: Database, options: ToolCallQueryOptions = {}): ToolCallQueryResult {
+export async function queryToolCalls(db: Database, options: ToolCallQueryOptions = {}): Promise<ToolCallQueryResult> {
   const page = Math.max(1, options.page ?? 1)
   const limit = Math.min(100, Math.max(1, options.limit ?? 50))
   const offset = (page - 1) * limit
@@ -309,16 +316,22 @@ export function queryToolCalls(db: Database, options: ToolCallQueryOptions = {})
     params.push(options.dateTo.length === 10 ? `${options.dateTo} 23:59:59` : options.dateTo)
   }
 
-  const total = (db.prepare(`SELECT COUNT(*) as count FROM tool_calls ${where}`).get(...params) as { count: number }).count
+  const readDb = readDbFor(db)
+  const total = (await readDb.get<{ count: number }>(
+    `SELECT COUNT(*) as count FROM tool_calls ${where}`, params, { label: 'tool call log count' },
+  ))!.count
 
-  const records = db.prepare(
+  const text = (column: string): string => options.previewChars === undefined
+    ? `tool_calls.${column}`
+    : `substr(tool_calls.${column}, 1, ${Math.max(0, Math.floor(options.previewChars)) + 1}) AS ${column}`
+  const records = await readDb.all<ToolCallRecord>(
     `SELECT
        tool_calls.id,
        tool_calls.timestamp,
        tool_calls.session_id as sessionId,
        tool_calls.tool_name as toolName,
-       tool_calls.input,
-       tool_calls.output,
+       ${text('input')},
+       ${text('output')},
        tool_calls.duration_ms as durationMs,
        tool_calls.status,
        s.type as sessionType,
@@ -326,8 +339,10 @@ export function queryToolCalls(db: Database, options: ToolCallQueryOptions = {})
      FROM tool_calls
      LEFT JOIN sessions s ON s.id = tool_calls.session_id
      ${where}
-     ORDER BY tool_calls.timestamp DESC LIMIT ? OFFSET ?`
-  ).all(...params, limit, offset) as ToolCallRecord[]
+     ORDER BY tool_calls.timestamp DESC LIMIT ? OFFSET ?`,
+    [...params, limit, offset],
+    { label: 'tool call log page' },
+  )
 
   return {
     records,

@@ -29,6 +29,6 @@ Auto prefers scoped specialist tasks for substantial execution. It still answers
 
 ## Verification and rollout
 
-Tests cover migration/reopen, transition validation, busy turns, unchanged workers, routing (including samplebot), shared-base prompt differences, cross-persona history, forks and Web rendering. The Android Companion has matching API/domain/reload tests and selector behavior.
+Tests cover migration/reopen, transition validation, busy turns, unchanged workers, routing (including specialist personas), shared-base prompt differences, cross-persona history, forks and Web rendering. The Android Companion has matching API/domain/reload tests and selector behavior.
 
 Deployment and independent review are separate gates. This change does not migrate historical personas or require a restart during implementation. A previous binary ignores the additive mode column; do not manually drop it or rewrite historical strand/task identities for rollback.

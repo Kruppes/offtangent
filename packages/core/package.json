@@ -1,6 +1,6 @@
 {
   "name": "@axiom/core",
-  "version": "0.30.0",
+  "version": "0.32.1",
   "private": true,
   "type": "module",
   "main": "dist/index.js",

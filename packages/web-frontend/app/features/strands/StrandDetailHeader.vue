@@ -28,6 +28,9 @@ const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
 const editing = ref(false)
+/** Secondary settings of the strand; folded by default, opened by edit/actions. */
+const detailsOpen = ref(false)
+watch(editing, value => { if (value) detailsOpen.value = true })
 const title = ref('')
 const tags = ref('')
 const projectId = ref('')
@@ -39,7 +42,7 @@ const modelError = ref<string | null>(null)
 const models = ref<SelectableModel[]>([])
 const actionsDetails = ref<HTMLDetailsElement | null>(null)
 /** A palette "archive" opens the actions so its undo is visible. */
-function openActions() { if (actionsDetails.value) actionsDetails.value.open = true }
+function openActions() { detailsOpen.value = true; if (actionsDetails.value) actionsDetails.value.open = true }
 const projectName = computed(() => projects.value.find(p => p.id === strand.value?.projectId)?.name ?? strand.value?.projectId)
 
 /*
@@ -112,6 +115,19 @@ async function edit(focus?: 'title') {
     titleInput.value?.select()
   }
 }
+const titleButton = ref<HTMLButtonElement | null>(null)
+/**
+ * Esc inside the edit form cancels the edit and hands focus back to the
+ * title. It is consumed here (preventDefault), so the page-level Esc (canvas
+ * -> history) does not fire for the same key press; the next Esc does.
+ */
+function cancelEdit(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing) return
+  event.preventDefault()
+  if (saving.value) return
+  editing.value = false
+  void nextTick(() => titleButton.value?.focus())
+}
 async function mutate(action: () => Promise<Thread>) {
   if (saving.value) return
   saving.value = true
@@ -174,16 +190,17 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
 </script>
 
 <template>
-  <header class="max-h-[50dvh] shrink-0 overflow-y-auto border-b border-border bg-background px-3 py-3 md:px-6" :aria-busy="loading || saving">
-    <p v-if="scopeGauge.status === 'ready' && scopeGauge.data.isolation" class="mb-2 text-xs" role="status" data-effective-memory-scope>
-      {{ t('context.provenance.effective') }}: {{ scopeGauge.data.isolation.effectivePolicy ?? 'unknown' }} · {{ scopeGauge.data.isolation.dataScope }}
-      <span v-if="scopeGauge.data.isolation.historyRetained" class="block">{{ t('context.provenance.retained') }}</span>
-    </p>
-    <div class="flex items-center gap-3">
+  <header class="max-h-[50dvh] shrink-0 overflow-y-auto border-b border-border bg-background px-2 py-1 md:px-4" :aria-busy="loading || saving" data-testid="strand-head">
+    <!-- Compact head (strand view): one row with title, view tabs and the
+         few controls used while working. Everything that is set once per
+         strand (persona, mode, model, project, tags, lineage, actions) sits
+         under "Details" so the conversation keeps the height. -->
+    <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 md:flex-nowrap">
       <Button v-if="showBack" class="min-h-11 min-w-11" variant="ghost" :aria-label="t('strandDetail.back')" @click="emit('back')"><AppIcon name="arrowLeft" class="h-5 w-5" /></Button>
-      <h1 class="min-w-0 flex-1 break-words text-lg font-semibold">
-        <button v-if="strand" type="button" class="group inline-flex min-h-11 max-w-full items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default" :disabled="saving" :title="t('strandDetail.renameHint')" data-strand-title-rename @click="edit('title')">
-          <span class="min-w-0 break-words">{{ strand.title || t('strandDetail.untitled') }}</span>
+      <slot name="lead" />
+      <h1 class="min-w-0 flex-1 truncate text-base font-semibold md:flex-initial md:max-w-[40%]">
+        <button v-if="strand" type="button" class="group inline-flex min-h-11 max-w-full items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default" :disabled="saving" :title="t('strandDetail.renameHint')" data-strand-title-rename @click="edit('title')" ref="titleButton">
+          <span class="min-w-0 truncate">{{ strand.title || t('strandDetail.untitled') }}</span>
           <AppIcon name="edit" size="sm" class="shrink-0 text-muted-foreground opacity-60 group-hover:opacity-100" />
           <span class="sr-only">{{ t('strandDetail.renameHint') }}</span>
         </button>
@@ -191,11 +208,23 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
       </h1>
       <span v-if="autoTitled" data-strand-title-auto class="shrink-0 rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground" :title="undoTitle ? t('strandDetail.autoTitleHint', { previous: undoTitle }) : t('strandDetail.autoTitleHintNoPrevious')">{{ t('strandDetail.autoTitleBadge') }}</span>
       <Button v-if="undoTitle" data-strand-title-undo class="min-h-11" variant="ghost" :disabled="saving" :title="t('strandDetail.autoTitleHint', { previous: undoTitle })" @click="undoAutoTitle">{{ t('strandDetail.autoTitleUndo') }}</Button>
-      <Button v-if="strand" class="min-h-11" variant="outline" :disabled="saving" :aria-expanded="editing" @click="editing ? editing = false : edit()">{{ t('strandDetail.edit') }}</Button>
-      <!-- Shell controls of the strand view (context column toggle, W3). -->
-      <slot name="actions" />
+      <!-- View tabs (Verlauf / Canvas) sit right at the title. -->
+      <div class="order-last basis-full md:order-none md:basis-auto"><slot name="tabs" /></div>
+      <div class="ml-auto flex shrink-0 items-center gap-1">
+        <!-- Shell controls of the strand view (running hint, context toggle). -->
+        <slot name="actions" />
+        <Button v-if="strand" data-testid="strand-details-toggle" class="min-h-11 gap-1 px-2" variant="ghost" :aria-expanded="detailsOpen" :aria-controls="`strand-details-${strandId}`" @click="detailsOpen = !detailsOpen">
+          <span>{{ t('strandView.details') }}</span>
+          <AppIcon name="chevronDown" size="sm" class="transition-transform" :class="detailsOpen ? 'rotate-180' : ''" />
+        </Button>
+      </div>
     </div>
     <p v-if="loading" role="status" class="text-sm text-muted-foreground">{{ t('strandDetail.loading') }}</p>
+    <div v-show="detailsOpen" :id="`strand-details-${strandId}`" data-testid="strand-details" class="pb-2">
+    <p v-if="scopeGauge.status === 'ready' && scopeGauge.data.isolation" class="mt-1 text-xs" role="status" data-effective-memory-scope>
+      {{ t('context.provenance.effective') }}: {{ scopeGauge.data.isolation.effectivePolicy ?? 'unknown' }} · {{ scopeGauge.data.isolation.dataScope }}
+      <span v-if="scopeGauge.data.isolation.historyRetained" class="block">{{ t('context.provenance.retained') }}</span>
+    </p>
     <!-- W5b lineage: where this strand was forked from, and its forks. -->
     <nav v-if="strand && (strand.parentStrandId || strand.childStrands?.length)" class="mt-1 flex min-w-0 flex-col gap-1 text-sm text-muted-foreground" :aria-label="t('fork.lineageLabel')" data-strand-lineage>
       <p v-if="strand.parentStrandId" class="flex min-w-0 flex-wrap items-center gap-x-1" data-lineage-parent>
@@ -219,7 +248,9 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
         </ul>
       </div>
     </nav>
+    </div>
     <Alert v-if="error" variant="destructive" role="alert" class="my-2"><AlertDescription>{{ error }}</AlertDescription><Button class="min-h-11" variant="ghost" :disabled="saving" @click="load">{{ t('strandDetail.retry') }}</Button><Button v-if="strand" class="min-h-11" variant="ghost" @click="error = ''">{{ t('strandDetail.dismiss') }}</Button></Alert>
+    <div v-show="detailsOpen" data-testid="strand-details-settings" class="pb-2">
     <template v-if="strand">
       <!-- One compact status row: context, Eco, persona/mode, model. Long names
            truncate visually; native labels and the existing pickers remain accessible. -->
@@ -245,6 +276,7 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
       <div class="mt-1 flex flex-wrap items-center gap-2 text-xs [overflow-wrap:anywhere]">
         <span class="rounded-md bg-muted px-2 py-1">{{ projectName || t('strandDetail.noProject') }}</span>
         <span v-for="tag in strand.tags" :key="tag" class="rounded-md border border-border px-2 py-1">#{{ tag }}</span>
+        <Button class="min-h-11" variant="outline" :disabled="saving" :aria-expanded="editing" @click="editing ? editing = false : edit()">{{ t('strandDetail.edit') }}</Button>
         <Button v-if="personaError" variant="ghost" class="min-h-11" @click="loadPersonas">{{ t('strandDetail.retry') }}</Button>
         <span v-if="modelDiffers" role="status" class="rounded-md bg-muted px-2 py-1 text-muted-foreground [overflow-wrap:anywhere]">{{ t('strandDetail.answeringWith', { model: runningModel!.modelId, next: strand.effectiveModel?.modelId || t('strandDetail.defaultModel') }) }}</span>
         <Button v-if="strand.pinnedModel" class="min-h-11" variant="ghost" :disabled="saving" @click="chooseModel(null)">{{ t('strandDetail.resetModel') }}</Button>
@@ -255,7 +287,7 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
         <Button class="min-h-11" variant="outline" :disabled="saving" @click="mutate(() => api.suggestion(strandId, 'accept'))">{{ t('strandDetail.accept') }}</Button>
         <Button class="min-h-11" variant="ghost" :disabled="saving" @click="mutate(() => api.suggestion(strandId, 'dismiss'))">{{ t('strandDetail.dismiss') }}</Button>
       </section>
-      <form v-if="editing" class="my-3 grid gap-3 rounded-lg border border-border p-3" @submit.prevent="save">
+      <form v-if="editing" class="my-3 grid gap-3 rounded-lg border border-border p-3" data-testid="strand-edit-form" @submit.prevent="save" @keydown.esc="cancelEdit">
         <label class="grid gap-1 text-sm">{{ t('strandDetail.title') }}<input ref="titleInput" v-model="title" maxlength="200" :disabled="saving" class="min-h-11 min-w-0 w-full rounded-md border border-input bg-background px-3 focus-visible:outline-ring" /></label>
         <label class="grid gap-1 text-sm">{{ t('strandDetail.project') }}<select v-model="projectId" :disabled="saving || projectsError" class="min-h-11 min-w-0 w-full rounded-md border border-input bg-background px-3"><option value="">{{ t('strandDetail.noProject') }}</option><option v-if="strand.projectId && !projects.some(p => p.id === strand!.projectId)" :value="strand.projectId">{{ projectName }}</option><option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
         <div v-if="projectsError" role="alert" class="text-sm">{{ t('strandDetail.projectsError') }} <Button class="min-h-11" variant="outline" type="button" @click="loadProjects">{{ t('strandDetail.retry') }}</Button></div>
@@ -264,6 +296,7 @@ onMounted(() => { void load(); void loadProjects(); void loadPersonas() })
       </form>
       <details ref="actionsDetails" class="mt-2"><summary class="flex min-h-11 cursor-pointer items-center text-sm font-medium focus-visible:outline-ring">{{ t('strandDetail.actions') }}</summary><StrandActions :key="strandId" :strand-id="strandId" :archived="strand.archived" :disabled="saving || loading" offer-command @command-run="openActions" @changed="load" @update:archived="update({ archived: $event })" @deleted="emit('deleted', $event)" /></details>
     </template>
+    </div>
     <ModelPickerDialog :open="modelOpen" :models="models" :pinned="strand?.pinnedModel ?? null" :loading="modelLoading" :error="modelError" :saving="saving" @close="!saving && (modelOpen = false)" @retry="loadModels" @select="chooseModel" />
   </header>
 </template>

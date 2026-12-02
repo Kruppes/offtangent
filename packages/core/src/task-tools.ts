@@ -32,6 +32,11 @@ import type { TaskCostSummary } from './task-cost.js'
 import { loadHeuristics } from './heuristics.js'
 import { isPrivateMcpSession, skipPrivateMcpSession } from './mcp-egress.js'
 import { checkLeanPreconditions, parseWorkerProfileInput } from './lean-worker-profile.js'
+import { goalDeadlines, type GoalParamsInput } from './goal-params.js'
+import { initGoal } from './goal-store.js'
+import { formatGoalListLine } from './task-control-tools.js'
+import { prepareGoalForCreate } from './goal-create.js'
+import type { ChecksDirProbe } from './goal-checks.js'
 
 export interface TaskToolsOptions {
   taskRuntime: TaskRuntimeTaskBoundary
@@ -96,6 +101,14 @@ export interface TaskToolsOptions {
    * Defaults to `checkAutomaticModelFor` (role `task:policy`).
    */
   checkAutomaticModel?: (provider: ProviderConfig, modelId: string) => { allowed: boolean; reason: string }
+  /** Goal mode (Spec v2 §2): directory of approved check definitions; default the host's ro bind mount `/etc/axiom/goal-checks`. */
+  goalChecksDir?: string
+  /** Goal mode: test seam for the read-only mount check of goalChecksDir. */
+  goalChecksProbe?: ChecksDirProbe
+  /** Goal mode: setting overrides for the default budget/rounds (tasks.goal.*). */
+  getGoalDefaults?: () => { defaultBudgetUsd?: number; defaultBudgetUsdCron?: number; defaultMaxRounds?: number }
+  /** Goal mode: context window of the routed model, for the default context budget (2 × window). */
+  resolveContextWindow?: (provider: ProviderConfig, modelId: string) => number | null
 }
 
 function readStrandModelPin(db: Database | undefined, sessionId: string): StrandModelPinRef | null {
@@ -256,7 +269,7 @@ export function createTaskTool(options: TaskToolsOptions): AgentTool {
       ),
       model_reason: Type.Optional(
         Type.String({
-          description: 'Short justification, REQUIRED for an exception model (the astra/fable lines) — pinned directly, as the default of an explicit provider, or as the configured default task model — and for thinking "xhigh". Shown in the task routing record.',
+          description: 'Short justification, REQUIRED for an exception model (the astra/fable/mythos lines) — pinned directly, as the default of an explicit provider, or as the configured default task model — and for thinking "xhigh". Shown in the task routing record.',
         })
       ),
       max_duration_minutes: Type.Optional(
@@ -288,6 +301,35 @@ export function createTaskTool(options: TaskToolsOptions): AgentTool {
         Type.String({
           description: 'Optional id of a predecessor task this task continues (e.g. one that hit its time budget or failed with work left). Its handoff/summary is injected into the new task\'s prompt as a clearly marked `<continuation_of>` block, so the successor picks up where the predecessor stopped instead of starting from zero.',
         })
+      ),
+      goal_condition: Type.Optional(
+        Type.String({
+          description: 'Optional goal mode: a measurable end state (20–4000 chars). Only this parameter switches the goal mode on. After each round the runner checks the goal (approved check + independent evaluator) and continues with a gap list until it is met or a limit (rounds, deadline, budget) is hit. Use only when the user explicitly asks for it.',
+        })
+      ),
+      goal_check_id: Type.Optional(
+        Type.String({ description: 'Goal mode: id of an approved check definition (approved by the operator only; no shell strings). Required for cronjobs.' })
+      ),
+      max_rounds: Type.Optional(
+        Type.Number({ description: 'Goal mode: working rounds incl. the first, integer 1–5 (default 3).' })
+      ),
+      goal_deadline_minutes: Type.Optional(
+        Type.Number({ description: 'Goal mode: absolute wall-clock limit from start (default max_rounds × max_duration_minutes, hard cap system max × 2).' })
+      ),
+      goal_budget_usd: Type.Optional(
+        Type.Number({ description: 'Goal mode: money cap for the whole goal run incl. evaluator, checks and child tasks (default 10 USD; cron 5 USD).' })
+      ),
+      goal_max_context_tokens: Type.Optional(
+        Type.Number({ description: 'Goal mode: cap on unweighted input+output tokens over all requests (default 2 × the model context window).' })
+      ),
+      goal_worktree: Type.Optional(
+        Type.String({ description: 'Goal mode: absolute path of the task worktree (an existing directory inside the goal worktree area, e.g. /workspace/goal-worktrees/<name>, created with git worktree add; no symlinks). The check runs only there. Inherited with continuation_of; required when the check cwd is <worktree>.' })
+      ),
+      goal_mutable_protected_paths: Type.Optional(
+        Type.Array(Type.String(), { description: 'Goal mode: protected globs of the check definition this goal is explicitly asked to change (exact glob strings, only if the definition allows it via protected_paths_mutable_by_goal). Never derived from the goal text.' })
+      ),
+      goal_reset_budget: Type.Optional(
+        Type.Boolean({ description: 'Goal mode with continuation_of: start a fresh budget instead of inheriting the lineage budget (audited).' })
       ),
       context: Type.Optional(
         Type.Object({
@@ -537,6 +579,26 @@ export function createTaskTool(options: TaskToolsOptions): AgentTool {
           effectivePrompt = `${formatContinuationContext(predecessor)}\n\n${effectivePrompt}`
         }
 
+        // Goal mode (Spec v2 §2, step S2): validated before the task row
+        // exists, so a bad goal is the caller's error and never a half goal.
+        // create_task always runs with trigger 'agent'; cron goal runs are
+        // validated in the cron path (§2.2, later step).
+        const goalPlan = prepareGoalForCreate(params as GoalParamsInput, {
+          db: options.db,
+          triggerType: 'agent',
+          maxDurationMinutes: maxDuration,
+          systemMaxDurationMinutes: options.maxDurationMinutesCap,
+          workerProfile,
+          continuationOf: continuationOfId,
+          modelContextWindow: options.resolveContextWindow?.(provider, getProviderDefaultModel(provider)) ?? null,
+          defaults: options.getGoalDefaults?.(),
+          checksDir: options.goalChecksDir,
+          checksProbe: options.goalChecksProbe,
+        })
+        if (!goalPlan.ok) {
+          return { content: [{ type: 'text' as const, text: `Error: ${goalPlan.error}` }], details: { error: true } }
+        }
+
         // Who delegated this task. Read from the task execution context (ALS),
         // which the task runner binds around every agent run — so a sub-task
         // created from inside task A carries A's id, deterministically, even
@@ -568,6 +630,29 @@ export function createTaskTool(options: TaskToolsOptions): AgentTool {
           routing: policy.routing,
           workerProfile,
         })
+
+        let goalLine = ''
+        if (goalPlan.goal && options.db) {
+          const g = goalPlan.goal
+          const inited = initGoal(options.db, task.id, {
+            condition: g.params.condition,
+            checkId: g.params.checkId,
+            checkSha256: g.checkSha256,
+            maxRounds: g.params.maxRounds,
+            ...goalDeadlines(new Date(), g.params.deadlineMinutes, options.maxDurationMinutesCap),
+            budgetUsd: g.params.budgetUsd,
+            maxContextTokens: g.params.maxContextTokens,
+            lineageId: g.lineageId,
+            startRound: g.startRound,
+            startManifest: { reset_budget: g.params.resetBudget, continuation_of: continuationOfId, integrity: g.integrity },
+            worktree: g.params.worktree,
+          })
+          if (!inited) {
+            options.taskRuntime.update(task.id, { status: 'failed', resultStatus: 'failed', errorMessage: 'goal mode could not be initialised' })
+            return { content: [{ type: 'text' as const, text: 'Error: goal mode could not be initialised for the new task.' }], details: { error: true } }
+          }
+          goalLine = `Goal mode: rounds ${g.startRound}..${g.params.maxRounds}, budget ${g.params.budgetUsd} USD, deadline ${g.params.deadlineMinutes} min${g.params.checkId ? `, check ${g.params.checkId}` : ', no check (evaluator only)'}${g.params.worktree ? `, worktree ${g.params.worktree}` : ''}\n`
+        }
 
         if (delegatedBy && taskAgentId) {
           delegationLogId = recordPersonaDelegation(options.db, {
@@ -617,7 +702,7 @@ export function createTaskTool(options: TaskToolsOptions): AgentTool {
         return {
           content: [{
             type: 'text' as const,
-            text: `${headline}\n\nTask ID: ${task.id}\nName: ${name}\nProvider: ${provider.name}\n${routingLine}Max Duration: ${maxDuration} minutes\n${attachedSkillsLine}${contextLine}${continuationLine}${personaLine}\n${closing}`,
+            text: `${headline}\n\nTask ID: ${task.id}\nName: ${name}\nProvider: ${provider.name}\n${routingLine}Max Duration: ${maxDuration} minutes\n${attachedSkillsLine}${contextLine}${continuationLine}${goalLine}${personaLine}\n${closing}`,
           }],
           details: {
             taskId: task.id,
@@ -745,7 +830,7 @@ export function listTasksTool(options: Pick<TaskToolsOptions, 'taskRuntime' | 'd
           const chain = subtree && subtree.descendants > 0
             ? `\n  Incl. ${subtree.descendants} sub-task(s): Tokens: ${subtree.subtree.promptTokens + subtree.subtree.completionTokens} | Cost: $${subtree.subtree.estimatedCost.toFixed(4)}`
             : ''
-          return `\u2022 [${t.status.toUpperCase()}] ${t.name}\n  ID: ${t.id}\n  Trigger: ${t.triggerType} | Duration: ${duration} | Tokens: ${tokens} | Cost: $${t.estimatedCost.toFixed(4)}${chain}\n  Created: ${t.createdAt}`
+          return `\u2022 [${t.status.toUpperCase()}] ${t.name}\n  ID: ${t.id}\n  Trigger: ${t.triggerType} | Duration: ${duration} | Tokens: ${tokens} | Cost: $${t.estimatedCost.toFixed(4)}${chain}${options.db ? formatGoalListLine(options.db, t.id) : ''}\n  Created: ${t.createdAt}`
         })
 
         return {

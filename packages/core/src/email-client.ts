@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { ImapFlow } from 'imapflow'
 import type { FetchMessageObject, MessageStructureObject } from 'imapflow'
 import { simpleParser } from 'mailparser'
@@ -94,6 +95,21 @@ export interface EmailSendInput {
   attachments?: EmailOutgoingAttachment[]
   appendToSentFolder?: boolean
   sentFolder?: string
+  /**
+   * Message-ID to send with, including the angle brackets. Callers that
+   * persist it before the handover (approval flow, H4) can later look the mail
+   * up in the Sent folder; the IMAP copy carries the same id.
+   */
+  messageId?: string
+}
+
+/** Result of looking a sent mail up by its Message-ID. */
+export interface EmailSentLookupResult {
+  found: boolean
+  /** Folder that holds the copy, when found. */
+  folder?: string
+  /** Folders that were searched. */
+  searched: string[]
 }
 
 export interface EmailSendResult {
@@ -141,6 +157,12 @@ export interface EmailClient {
     partId: string,
   ) => Promise<EmailAttachmentDownload>
   sendMessage: (account: EmailClientAccount, input: EmailSendInput) => Promise<EmailSendResult>
+  /**
+   * Searches the Sent folder(s) for a message with this Message-ID. Read-only.
+   * Optional so test doubles and older clients without it keep compiling; a
+   * missing implementation means "could not check".
+   */
+  findSentMessage?: (account: EmailClientAccount, messageId: string) => Promise<EmailSentLookupResult>
 }
 
 const DEFAULT_LIST_LIMIT = 50
@@ -315,31 +337,47 @@ export class EmailSendUnknownOutcomeError extends Error {
   }
 }
 
-/** Codes that prove the message never left this process. */
+/**
+ * Error codes that prove the message never left this process. Raw Node codes
+ * (test doubles, other transports) plus nodemailer's own codes for steps that
+ * all run before `DATA`. `ECONNECTION` is NOT here: nodemailer also uses it for
+ * "Connection closed unexpectedly", which can hit after the message was sent.
+ */
 const SMTP_PRE_HANDOVER_CODES = new Set([
   'ECONNREFUSED',
   'ENOTFOUND',
   'EAI_AGAIN',
-  'ECONNECTION',
   'CONNECT_TIMEOUT',
+  'EDNS',
   'EAUTH',
   'AUTHENTICATIONFAILED',
   'EENVELOPE',
+  'EREQUIRETLS',
 ])
 
 /**
  * Could this failure have left a delivered mail behind?
  *
- * Refused connection, unknown host, TLS handshake and authentication all happen
- * before a single byte of the message is transferred. A timeout, a closed
- * socket or an unclassified error can hit after `DATA`, and then "failed" is a
- * lie that invites a duplicate send — so anything unclear counts as unknown.
+ * Refused connection, unknown host, TLS handshake, authentication and envelope
+ * (MAIL FROM / RCPT TO / DATA command) all fail before a single byte of the
+ * message is transferred. A timeout, a closed or reset socket, a rejected
+ * message body or an unclassified error can hit after `DATA`, and then
+ * "failed" is a lie that invites a duplicate send — so anything unclear counts
+ * as unknown. nodemailer overwrites `code` (e.g. `ESOCKET`) but keeps the
+ * socket's `syscall` and message, which is how a refused connect is told apart
+ * from a reset mid-transfer.
  */
 export function isUnknownSendOutcome(err: unknown): boolean {
-  const error = err as { code?: string; message?: string }
+  const error = err as { code?: string; message?: string; syscall?: string; command?: string }
   const code = error?.code ?? ''
-  const text = `${code} ${error?.message ?? String(err)}`
+  const message = error?.message ?? String(err)
+  const text = `${code} ${message}`
   if (SMTP_PRE_HANDOVER_CODES.has(code)) return false
+  if (error?.syscall === 'connect' || error?.syscall === 'getaddrinfo') return false
+  if (/^(connect|getaddrinfo) E[A-Z_]+/.test(message)) return false
+  if (code === 'ETLS' && (error?.command === 'CONN' || error?.command === 'STARTTLS')) return false
+  if (code === 'EMESSAGE' && (error?.command === 'API' || error?.command === 'MAIL FROM')) return false
+  if (/Greeting never received/i.test(message)) return false
   if (/self[- ]signed|SELF_SIGNED_CERT|DEPTH_ZERO|certificate|ERR_TLS|altname|wrong version number/i.test(text)) {
     return false
   }
@@ -458,6 +496,17 @@ async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string))
   }
   return Buffer.concat(chunks)
+}
+
+/**
+ * A fresh RFC 5322 Message-ID for an outgoing mail, chosen by us (not by
+ * nodemailer) so it can be stored before the SMTP handover (H4). The domain is
+ * taken from the sender address so the id looks like any other mail of the
+ * account.
+ */
+export function createOutgoingMessageId(senderAddress: string): string {
+  const domain = /@([A-Za-z0-9.-]+)\s*>?\s*$/.exec(senderAddress.trim())?.[1]?.toLowerCase()
+  return `<${randomUUID()}@${domain || 'localhost'}>`
 }
 
 function fromAddress(account: EmailClientAccount): string {
@@ -629,6 +678,7 @@ export function createEmailClient(): EmailClient {
           inReplyTo: input.inReplyTo,
           references: input.references,
           attachments: input.attachments,
+          ...(input.messageId ? { messageId: input.messageId } : {}),
         })
 
         sent = {
@@ -666,7 +716,39 @@ export function createEmailClient(): EmailClient {
         appendedToSent,
       }
     },
+
+    async findSentMessage(account, messageId) {
+      return withImap(account, async client => {
+        const folders = await client.list()
+        const searched = sentFolderCandidates(folders)
+        for (const path of searched) {
+          const lock = await client.getMailboxLock(path, { readOnly: true })
+          try {
+            const uids = await client.search({ header: { 'message-id': messageId } }, { uid: true })
+            if (Array.isArray(uids) && uids.length > 0) return { found: true, folder: path, searched }
+          } finally {
+            lock.release()
+          }
+        }
+        return { found: false, searched }
+      })
+    },
   }
+}
+
+/**
+ * Where a sent copy can live: the folder flagged `\Sent` (servers that file
+ * SMTP submissions themselves, e.g. Gmail) and the folder the append path
+ * writes to. Exported for tests.
+ */
+export function sentFolderCandidates(folders: Array<{ path: string; specialUse?: string | undefined }>): string[] {
+  const out: string[] = []
+  for (const folder of folders) {
+    if (folder.specialUse === '\\Sent' && !out.includes(folder.path)) out.push(folder.path)
+  }
+  const fallback = folders.find(folder => folder.path === DEFAULT_SENT_FOLDER)
+  if (fallback && !out.includes(fallback.path)) out.push(fallback.path)
+  return out
 }
 
 async function buildRawMessage(account: EmailClientAccount, input: EmailSendInput): Promise<Buffer> {
@@ -682,6 +764,7 @@ async function buildRawMessage(account: EmailClientAccount, input: EmailSendInpu
     inReplyTo: input.inReplyTo,
     references: input.references,
     attachments: input.attachments,
+    ...(input.messageId ? { messageId: input.messageId } : {}),
   })
   return info.message as Buffer
 }

@@ -87,7 +87,7 @@ export function useProvidersApi() {
     apiFetch<{ models: AvailableModel[] }>(`/api/providers/models/${providerType}`)
 
   const getLiveModels = (providerId: string) =>
-    apiFetch<{ models: AvailableModel[] }>(`/api/providers/${providerId}/live-models`)
+    apiFetch<{ models: AvailableModel[], warnings?: string[], rejected?: { id: string, reason: string }[] }>(`/api/providers/${providerId}/live-models`)
 
   const getOllamaModels = (providerId: string) =>
     apiFetch<{ models: OllamaModel[] }>(`/api/providers/${providerId}/ollama-models`)

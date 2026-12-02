@@ -291,6 +291,25 @@ describe('codemode allowlists', () => {
 })
 
 describe('codemode execution', () => {
+  // read_file vision fix (2026-11-30, review finding 1): a nested read_file
+  // that returns an image block must not put the base64 into the script's
+  // text result or the call log (which end up in the database).
+  it('never puts base64 of a nested image result into text or details', async () => {
+    const b64 = Buffer.from('PNGDATA-'.repeat(64)).toString('base64')
+    const read: AgentTool = {
+      name: 'read_file', label: 'read_file', description: 'Synthetic read_file tool.',
+      parameters: Type.Object({ path: Type.Optional(Type.String()) }),
+      execute: async () => ({ content: [{ type: 'text', text: 'Image file /w/x.png (10x10 px). The image is attached below.' }, { type: 'image', data: b64, mimeType: 'image/png' }], details: undefined }),
+    }
+    const { tool } = build([read])
+    const { result, text, details } = await run(tool, `const r = await tools.read_file({ path: "/w/x.png" }); return r`)
+    expect(details.ok).toBe(true)
+    expect(text).toContain('Image file /w/x.png')
+    expect(JSON.stringify(result)).not.toContain(b64)
+    expect(JSON.stringify(details)).not.toContain(b64)
+    expect(result.content.every(c => c.type === 'text')).toBe(true)
+  })
+
   it('chains calls: the result of one feeds the next', async () => {
     const list = fakeTool('list_files', () => 'a.txt\nb.txt')
     const read = fakeTool('read_file', args => `content of ${String(args.path)}`)

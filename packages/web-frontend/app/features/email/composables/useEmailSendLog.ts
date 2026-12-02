@@ -1,5 +1,6 @@
 import type {
   EmailSendLogDecision,
+  EmailSendLogEditInput,
   EmailSendLogEntry,
   EmailSendLogQuery,
   EmailSendLogStatus,
@@ -89,11 +90,26 @@ export function useEmailSendLog() {
    * after an SMTP error, or the state the competing decision won with), so the
    * row is refreshed even on error.
    */
-  async function decide(id: string, action: EmailSendLogDecision): Promise<EmailSendLogEntry | null> {
+  async function decide(
+    id: string,
+    action: EmailSendLogDecision,
+    options: { confirmUncertain?: boolean; expectedAttemptId?: string | null } = {},
+  ): Promise<EmailSendLogEntry | null> {
     decidingId.value = id
     error.value = null
     try {
-      const { entry } = await emailApi.decideSendLogEntry(id, action)
+      // Approving sends the revision on screen, so an edit made elsewhere in
+      // the meantime is never approved unseen.
+      const shown = entries.value.find(entry => entry.id === id)
+      // A retry of an entry whose delivery is unclear (H4) only carries the
+      // confirmation the dialog asked for, bound to the attempt the dialog
+      // showed; the server refuses it for any other attempt.
+      const { entry } = await emailApi.decideSendLogEntry(id, action, {
+        ...(action === 'approve' ? { revision: shown?.revision } : {}),
+        ...(action === 'retry' && options.confirmUncertain
+          ? { confirmUncertain: true, expectedAttemptId: options.expectedAttemptId }
+          : {}),
+      })
       replaceEntry(entry)
       return entry
     } catch (err) {
@@ -101,6 +117,26 @@ export function useEmailSendLog() {
       const refreshed = await emailApi.getSendLogEntry(id).catch(() => null)
       if (refreshed) replaceEntry(refreshed.entry)
       return refreshed?.entry ?? null
+    } finally {
+      decidingId.value = null
+    }
+  }
+
+  /**
+   * Saves an edit of a held mail. Returns the updated entry, or throws with the
+   * server message (policy rejection, stale revision, invalid address) after
+   * refreshing the row to the state the server now holds.
+   */
+  async function edit(id: string, input: EmailSendLogEditInput): Promise<EmailSendLogEntry> {
+    decidingId.value = id
+    try {
+      const { entry } = await emailApi.editSendLogEntry(id, input)
+      replaceEntry(entry)
+      return entry
+    } catch (err) {
+      const refreshed = await emailApi.getSendLogEntry(id).catch(() => null)
+      if (refreshed) replaceEntry(refreshed.entry)
+      throw err
     } finally {
       decidingId.value = null
     }
@@ -130,6 +166,7 @@ export function useEmailSendLog() {
     hasActiveFilters,
     decidingId,
     decide,
+    edit,
     fetchEntries,
     loadMore,
     resetFilters,

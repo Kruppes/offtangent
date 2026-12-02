@@ -9,8 +9,32 @@
 # and the newest trailer on the public branch is where the next run continues.
 # The push is always a plain fast-forward; this script never forces.
 #
-# Transformation of one main commit C (first parent C1) into its public commit:
-#   tree     public parent tree + the changes C1 -> C, minus PUBLISH_EXCLUDE.
+# Bridge: the trailer normally names a first-parent commit of main. If it names
+# a commit that only entered main as a later parent of a merge (a prep branch
+# was published first, then merged into main), the oldest first-parent commit
+# of main that contains it is the bridge commit M. M becomes the first new
+# public commit with the whole delta Source-Commit -> M; the first-parent
+# commits of main before M are not published one by one (they would diff
+# against the wrong base), their subjects are listed in M's message. After the
+# bridge the tree of M's public commit must equal the transformed tree of M
+# (as in gate 5), so the next run continues on the first-parent line. A
+# trailer that is no ancestor of SOURCE_REF still aborts.
+#
+# Squash (PUBLISH_SQUASH=yes): exactly one public commit on top of the public
+# tip, with the whole delta Source-Commit -> SOURCE_REF and the trailer
+# "Source-Commit: <SOURCE_REF sha>"; its tree must equal the transformed tree of
+# SOURCE_REF (as for the bridge), so the next normal run sees "public tip =
+# source <sha>" and continues commit by commit. The commits in between and
+# their messages are neither published nor checked; gates 1-4 run over the one
+# commit (its diff, tree and message). Message: MESSAGE_DIR/<SOURCE_REF sha>.msg
+# if present, otherwise a neutral generated message without a commit list.
+# Dates are those of SOURCE_REF. A release tag is set only when SOURCE_REF
+# itself is a "chore(release): x.y.z" commit.
+#
+# Transformation of one main commit C into its public commit (P = the previous
+# source commit: the Source-Commit of the public parent; on the first-parent
+# line this is the first parent of C):
+#   tree     public parent tree + the changes P -> C, minus PUBLISH_EXCLUDE.
 #            Every added or modified file goes through the replacement map
 #            REPLACE_FILE (outside the repository, it names private terms;
 #            "literal==>replacement" per line, git filter-repo --replace-text
@@ -19,7 +43,8 @@
 #            cleanup and as a safety net.
 #            A commit that changes nothing public (e.g. only .forgejo) is skipped.
 #   message  the original message; a merge "Merge branch 'x' ..." becomes
-#            "merge: integrate x" and gets the subjects of the merged commits.
+#            "merge: integrate x" and gets the subjects of the merged commits
+#            (for the bridge commit: of all its commits not contained in P).
 #            MESSAGE_DIR/<full sha>.msg replaces a message (for a message that
 #            fails the gates: rewrite it generically there, never on main).
 #   identity author and committer of the current public tip; original dates.
@@ -44,14 +69,17 @@
 #   PUBLISH_EXCLUDE       private paths, space separated, exact paths or directories
 #                         (default: private CI, the root work documents TESTLOG.md
 #                         and REVIEW-BRIEF.md, the HA relay operations notes that
-#                         were committed and later deleted on main, and the
-#                         instance-specific HA turn log copy script:
-#                         ".forgejo .github/workflows TESTLOG.md REVIEW-BRIEF.md docs/reference/ha-relay-ci-review.md docs/reference/ha-relay-deployment.md integrations/home_assistant/tools/pull_turns.sh")
+#                         were committed and later deleted on main, the
+#                         instance-specific HA turn log copy script, the root work notes FOLLOWUPS.md
+#                         and PLAN-*.md (each PLAN file listed by name; no globs) and the home-lab
+#                         vision smoke test:
+#                         ".forgejo .github/workflows TESTLOG.md REVIEW-BRIEF.md docs/reference/ha-relay-ci-review.md docs/reference/ha-relay-deployment.md integrations/home_assistant/tools/pull_turns.sh FOLLOWUPS.md PLAN-mail-approval-edit.md packages/core/src/vision.smoke.test.ts")
 #   BLOCKLIST_FILE        regex rules               (default: /data/secrets/publish-blocklist.txt)
 #   REPLACE_FILE          replacement map           (default: /data/secrets/publish-replacements.txt, optional)
 #   MESSAGE_GREP_FILE     extra message rules       (default: /data/secrets/publish-message-grep.txt, optional)
 #   MESSAGE_DIR           message overrides         (default: /data/secrets/publish-messages)
 #   PUBLISH_ALLOW_REPLACE yes = accept replacement map hits on new commits
+#   PUBLISH_SQUASH        yes = publish everything since the public tip as ONE commit
 #   GITLEAKS              gitleaks binary           (default: gitleaks, falls back to /data/bin/gitleaks)
 #   PUBLISH_SKIP_FETCH    yes = do not fetch origin (tests against a local remote)
 #
@@ -63,7 +91,7 @@ shopt -s inherit_errexit
 SOURCE_REF="${SOURCE_REF:-origin/main}"
 PUBLISH_URL="${PUBLISH_URL:-git@github.com:Kruppes/offtangent.git}"
 PUBLISH_BRANCH="${PUBLISH_BRANCH:-main}"
-PUBLISH_EXCLUDE="${PUBLISH_EXCLUDE:-.forgejo .github/workflows TESTLOG.md REVIEW-BRIEF.md docs/reference/ha-relay-ci-review.md docs/reference/ha-relay-deployment.md integrations/home_assistant/tools/pull_turns.sh}"
+PUBLISH_EXCLUDE="${PUBLISH_EXCLUDE:-.forgejo .github/workflows TESTLOG.md REVIEW-BRIEF.md docs/reference/ha-relay-ci-review.md docs/reference/ha-relay-deployment.md integrations/home_assistant/tools/pull_turns.sh FOLLOWUPS.md PLAN-mail-approval-edit.md packages/core/src/vision.smoke.test.ts}"
 BLOCKLIST_FILE="${BLOCKLIST_FILE:-/data/secrets/publish-blocklist.txt}"
 REPLACE_FILE="${REPLACE_FILE:-/data/secrets/publish-replacements.txt}"
 MESSAGE_GREP_FILE="${MESSAGE_GREP_FILE:-/data/secrets/publish-message-grep.txt}"
@@ -145,36 +173,72 @@ retry git fetch -q "$PUBLISH_URL" "refs/heads/$PUBLISH_BRANCH" || die "cannot fe
 last=$(git log -1 --format=%B "$remote_sha" | sed -n 's/^Source-Commit: \([0-9a-f]\{40\}\)$/\1/p' | tail -n1)
 [ -n "$last" ] || die "public tip $remote_sha has no Source-Commit trailer (legacy snapshot chain?)"
 git cat-file -e "$last^{commit}" 2>/dev/null || die "Source-Commit $last of the public tip is unknown here"
+git merge-base --is-ancestor "$last" "$src_sha" \
+  || die "Source-Commit $last is not an ancestor of $SOURCE_REF"
+# (lists are captured before grep: under pipefail an early-exiting grep -q
+# would SIGPIPE the producer and turn a match into a failure)
+squash=""
+[ "${PUBLISH_SQUASH:-}" = "yes" ] && squash=yes
+bridge=""
 first_parents=$(git rev-list --first-parent "$src_sha")
-grep -qx "$last" <<< "$first_parents" \
-  || die "Source-Commit $last is not on the first-parent line of $SOURCE_REF"
+if [ -z "$squash" ] && ! grep -qx "$last" <<< "$first_parents"; then
+  # last came in through a later merge parent: the bridge commit is the oldest
+  # first-parent commit of the source that descends from it
+  fp_after=$(git rev-list --first-parent --reverse "$last..$src_sha")
+  descendants=$(git rev-list --ancestry-path "$last..$src_sha")
+  bridge=$(grep -Fx -f <(printf '%s\n' "$descendants") <<< "$fp_after" | sed -n 1p || true)
+  [ -n "$bridge" ] || die "Source-Commit $last: no first-parent commit of $SOURCE_REF contains it"
+fi
 ident_name=$(git log -1 --format=%an "$remote_sha")
 ident_email=$(git log -1 --format=%ae "$remote_sha")
 log "public tip $remote_sha = source $last, identity $ident_name <$ident_email>"
+
+# counts the paths where a public tree differs from the transformed source tree
+# in a way the replacement map does not explain; logs each one with a label
+unexplained_paths() {
+  local expect=$1 public=$2 label=$3 p want have count=0
+  while IFS= read -r -d '' p; do
+    # Paths newly excluded since the previous publication may still be present
+    # in its tip. Remove them in the first new commit, not at the remote gate.
+    is_excluded "$p" && continue
+    want=$(git rev-parse -q --verify "$public:$p" || true)
+    have=$(git rev-parse -q --verify "$expect:$p" || true)
+    if [ -n "$want" ] && [ -n "$have" ] && [ "$(replace_blob "$have")" = "$want" ]; then
+      continue
+    fi
+    count=$((count + 1))
+    log "$label differs from its source in $p"
+  done < <(git diff -z --name-only --no-renames "$expect" "$public")
+  printf '%s\n' "$count"
+}
 
 # --- gate 5: the public tip corresponds to its Source-Commit ------------------
 expect_tree=$(full_public_tree "$last")
 remote_tree=$(git rev-parse "$remote_sha^{tree}")
 if [ "$expect_tree" != "$remote_tree" ]; then
   # differences are acceptable only where the replacement map explains them
-  unexplained=0
-  while IFS= read -r -d '' p; do
-    # Paths newly excluded since the previous publication may still be present
-    # in its tip. Remove them in the first new commit, not at the remote gate.
-    is_excluded "$p" && continue
-    want=$(git rev-parse -q --verify "$remote_tree:$p" || true)
-    have=$(git rev-parse -q --verify "$expect_tree:$p" || true)
-    if [ -n "$want" ] && [ -n "$have" ] && [ "$(replace_blob "$have")" = "$want" ]; then
-      continue
-    fi
-    unexplained=$((unexplained + 1))
-    log "public tip differs from its source in $p"
-  done < <(git diff -z --name-only --no-renames "$expect_tree" "$remote_tree")
+  unexplained=$(unexplained_paths "$expect_tree" "$remote_tree" "public tip")
   [ "$unexplained" -eq 0 ] || die "public tip $remote_sha does not match source $last ($unexplained file(s))"
   log "public tip matches its source after the replacement map"
 fi
 
-mapfile -t todo < <(git rev-list --first-parent --reverse "$last..$src_sha")
+if [ -n "$squash" ]; then
+  if [ "$last" = "$src_sha" ]; then
+    todo=()
+  else
+    todo=("$src_sha")
+    log "squash: publishing ${src_sha:0:12} as one commit with the delta ${last:0:12} -> ${src_sha:0:12}" \
+      "($(git rev-list --count "$last..$src_sha") source commit(s), not published one by one)"
+  fi
+elif [ -n "$bridge" ]; then
+  skipped=$(git rev-list --first-parent --count "$last..$bridge^1")
+  log "bridge: Source-Commit $last is not on the first-parent line of $SOURCE_REF;" \
+    "publishing ${bridge:0:12} with the delta ${last:0:12} -> ${bridge:0:12}" \
+    "($skipped first-parent commit(s) before it are folded into it)"
+  mapfile -t todo < <(printf '%s\n' "$bridge"; git rev-list --first-parent --reverse "$bridge..$src_sha")
+else
+  mapfile -t todo < <(git rev-list --first-parent --reverse "$last..$src_sha")
+fi
 if [ "${#todo[@]}" -eq 0 ]; then
   log "nothing to publish: public $PUBLISH_BRANCH is at $last (0 new commits)"
   exit 0
@@ -184,6 +248,7 @@ log "${#todo[@]} source commit(s) after $last"
 # --- build the public commits (objects only, no refs) -------------------------
 parent=$remote_sha
 parent_tree=$remote_tree
+prev=$last
 new_commits=()
 replaced_total=0
 idx="$work/index"
@@ -215,9 +280,23 @@ for c in "${todo[@]}"; do
       fi
     fi
     printf '%s %s\t%s\n' "$new_mode" "$out_sha" "$path" >> "$work/info"
-  done < <(git diff-tree -z -r --no-renames --no-commit-id "$c^1" "$c")
+  done < <(git diff-tree -z -r --no-renames --no-commit-id "$prev" "$c")
   [ -s "$work/info" ] && GIT_INDEX_FILE="$idx" git update-index --index-info < "$work/info"
   tree=$(GIT_INDEX_FILE="$idx" git write-tree)
+  base=$prev
+  prev=$c
+  if [ "$c" = "$bridge" ] || [ -n "$squash" ]; then
+    # the bridge/squash commit must land exactly on the transformed tree of its
+    # source, otherwise the next run would stop at gate 5
+    mode=bridge
+    [ -n "$squash" ] && mode=squash
+    bridge_expect=$(full_public_tree "$c")
+    if [ "$tree" != "$bridge_expect" ]; then
+      unexplained=$(unexplained_paths "$bridge_expect" "$tree" "$mode commit")
+      [ "$unexplained" -eq 0 ] || die "$mode commit for ${c:0:12} does not match its source ($unexplained file(s))"
+    fi
+    log "$mode: tree of ${c:0:12} matches its source"
+  fi
   if [ "$tree" = "$parent_tree" ]; then
     log "skip ${c:0:12} (no public change): $(git log -1 --format=%s "$c")"
     continue
@@ -226,6 +305,15 @@ for c in "${todo[@]}"; do
   if [ -r "$MESSAGE_DIR/$c.msg" ]; then
     cat "$MESSAGE_DIR/$c.msg" > "$msgfile"
     log "message of ${c:0:12} taken from $MESSAGE_DIR"
+  elif [ -n "$squash" ]; then
+    # neutral: the messages of the squashed commits are not published, so
+    # neither are their subjects
+    {
+      printf 'Update to the state of %s\n\n' "$(git log -1 --format=%cd --date=short "$c")"
+      printf 'Collects all changes since the previous public commit (%s) in one commit.\n' \
+        "$(git log -1 --format=%cd --date=short "$last")"
+    } > "$msgfile"
+    log "squash: generated a neutral message (no override $MESSAGE_DIR/$c.msg)"
   else
     git log -1 --format=%B "$c" > "$msgfile"
     if [ -n "$(git rev-parse -q --verify "$c^2" || true)" ]; then
@@ -238,7 +326,12 @@ for c in "${todo[@]}"; do
         printf '%s\n\n' "$subj"
         [ -n "$body" ] && printf '%s\n\n' "$body"
         printf 'Contained commits:\n'
-        git log --format='- %s' "$c^1..$c^2"
+        if [ "$c" = "$bridge" ]; then
+          # everything since the previous publication, both merge sides
+          git log --format='- %s' "$c^@" --not "$base"
+        else
+          git log --format='- %s' "$c^1..$c^2"
+        fi
       } > "$msgfile"
     fi
   fi
@@ -352,7 +445,10 @@ log "blocklist: clean ($rule_no rules, files and messages)"
 # --- release tags ---------------------------------------------------------------
 tags=()
 for c in "${new_commits[@]}"; do
-  ver=$(git log -1 --format=%s "$c" | sed -n 's/^chore(release): v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+  subj_src=$c
+  # squash: only SOURCE_REF itself can carry a release; its message is replaced
+  [ -n "$squash" ] && subj_src=$src_sha
+  ver=$(git log -1 --format=%s "$subj_src" | sed -n 's/^chore(release): v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
   [ -n "$ver" ] || continue
   if [ -n "$(retry git ls-remote "$PUBLISH_URL" "refs/tags/v$ver" | cut -f1 || true)" ]; then
     die "tag v$ver already exists on $PUBLISH_URL"

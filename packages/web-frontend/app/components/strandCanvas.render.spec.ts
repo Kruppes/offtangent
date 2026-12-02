@@ -15,6 +15,7 @@ import { parse, compileScript } from '@vue/compiler-sfc'
 import { transpileModule, ModuleKind } from 'typescript'
 import { createStrandCanvasState, type CanvasViewUpdate, type StrandCanvasState } from '../composables/useStrandCanvas'
 import * as shortcuts from '../composables/useShortcuts'
+import * as shortcutRules from '../utils/shortcuts'
 
 interface Node {
   tag: string
@@ -93,6 +94,7 @@ function loadComponent(): Component {
     '~/composables/useStrandCanvas': { useStrandCanvas: () => state },
     // The real central shortcut dispatcher: its one window listener is what the keys below reach.
     '~/composables/useShortcuts': shortcuts,
+    '~/utils/shortcuts': shortcutRules,
   }
   new Function('require', 'exports', outputText)((name: string) => {
     if (!(name in modules)) throw new Error(`Unexpected import: ${name}`)
@@ -238,6 +240,23 @@ describe('strand canvas shell', () => {
     expect(byTestId(root, 'canvas-open')).toBeDefined()
 
     for (const handler of keydown) handler({ key: 'Escape', preventDefault: () => {} })
+    await flush()
+    expect(byTestId(root, 'canvas-open')).toBeUndefined()
+  })
+
+  it('leaves Escape to a field being edited and closes on the next Escape from free space', async () => {
+    const root = mount(StrandCanvas, { strandId: STRAND })
+    await flush()
+    const keydown = listeners.keydown ?? []
+    for (const handler of keydown) handler({ key: 'j', ctrlKey: true, preventDefault: () => {} })
+    await flush()
+    expect(byTestId(root, 'canvas-open')).toBeDefined()
+
+    for (const handler of keydown) handler({ key: 'Escape', target: { tagName: 'INPUT', type: 'text' }, preventDefault: () => {} })
+    await flush()
+    expect(byTestId(root, 'canvas-open')).toBeDefined()
+
+    for (const handler of keydown) handler({ key: 'Escape', target: { tagName: 'BUTTON' }, preventDefault: () => {} })
     await flush()
     expect(byTestId(root, 'canvas-open')).toBeUndefined()
   })

@@ -113,10 +113,12 @@ describe('getLiveModels (dynamic catalog)', () => {
   })
 
   it('rejects provider types that do not use a dynamic catalog', async () => {
+    // OpenAI has a live list since the adapter registry; Google stays a
+    // static catalog without one.
     const provider = addProvider({
-      name: 'OpenAI',
-      providerType: 'openai',
-      apiKey: 'sk-openai-test',
+      name: 'Google',
+      providerType: 'google',
+      apiKey: 'sk-google-test',
       enabledModels: [],
     })
 
@@ -130,6 +132,30 @@ describe('getLiveModels (dynamic catalog)', () => {
   it('rejects an unknown provider id', async () => {
     const service = createProvidersService()
     await expect(service.getLiveModels('does-not-exist')).rejects.toBeInstanceOf(ProvidersNotFoundError)
+  })
+})
+
+describe('getLiveModels (OpenAI API key, adapter registry)', () => {
+  it('refreshes the live list and reports rejected ids through getLiveModelStatus', async () => {
+    const provider = addProvider({ name: 'OpenAI', providerType: 'openai', apiKey: 'sk-openai-test', enabledModels: ['gpt-4o-mini'] })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }, { id: 'text-embedding-3-large' }, { id: 'gpt-4o-latest' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    const service = createProvidersService()
+
+    const models = await service.getLiveModels(provider.id)
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/v1\/models$/)
+    expect(models.map(m => m.id)).toContain('gpt-4o-mini')
+    const status = service.getLiveModelStatus(provider.id)
+    expect(status.rejected).toEqual(expect.arrayContaining([
+      { id: 'text-embedding-3-large', reason: 'non_chat' },
+      { id: 'gpt-4o-latest', reason: 'latest_alias' },
+    ]))
+    expect(status.warnings).toEqual([])
+    expect(loadProvidersDecrypted().providers.find(p => p.id === provider.id)?.enabledModels).toEqual(['gpt-4o-mini'])
   })
 })
 
@@ -428,5 +454,100 @@ describe('device login lifetime follows the device code (review finding 4)', () 
     expect(saved?.providerType).toBe('kimi-coding-oauth')
     expect(saved?.oauthCredentials?.access).toBe('kimi-access-unpolled')
     expect(saved?.baseUrl).toBe('https://api.kimi.com/coding')
+  })
+})
+
+// Follow-up review P0-N1: a formally valid answer that echoes a credential
+// into its fields; the API answer of GET /:id/live-models (models + status,
+// as the controller builds it) and the cache never contain it.
+describe('getLiveModels: upstream values never reach the API answer (P0-N1)', () => {
+  const LEAK = 'Bearer sk-ant-oat01-FAKE-LEAK-0123456789'
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+
+  async function apiAnswer(providerId: string) {
+    const service = createProvidersService()
+    const models = await service.getLiveModels(providerId)
+    const { warnings, rejected } = service.getLiveModelStatus(providerId)
+    return { models, warnings, rejected }
+  }
+
+  function exposed(answer: unknown): string {
+    const cache = path.join(tempDataDir, 'config', 'live-models.json')
+    return JSON.stringify(answer) + (fs.existsSync(cache) ? fs.readFileSync(cache, 'utf-8') : '')
+  }
+
+  it('Codex (OAuth)', async () => {
+    const provider = addOAuthProvider({
+      name: 'ChatGPT', providerType: 'openai-codex', enabledModels: ['gpt-5-codex'],
+      oauthCredentials: { access: 'codex-access', refresh: 'codex-refresh', expires: Date.now() + 3_600_000, accountId: 'acct-1' },
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const entry = (slug: string, extra: Record<string, unknown> = {}) => ({
+      slug, display_name: slug, visibility: 'list', supported_in_api: true, context_window: 272000,
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }], input_modalities: ['text'], ...extra,
+    })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({
+      models: [
+        entry('gpt-5-codex'),
+        entry('gpt-7-sol', { visibility: LEAK }),
+        entry('gpt-7-terra', { minimal_client_version: LEAK }),
+        entry('gpt-7-luna', { display_name: LEAK }),
+        entry(LEAK),
+      ],
+    }))
+
+    const answer = await apiAnswer(provider.id)
+
+    expect(answer.rejected).toEqual(expect.arrayContaining([
+      { id: 'gpt-7-sol', reason: 'visibility_not_list' },
+      { id: 'gpt-7-terra', reason: 'client_version_invalid' },
+    ]))
+    expect(answer.warnings).toContain('1 ids with unsafe format dropped')
+    expect(exposed(answer)).not.toContain('sk-ant-oat01-FAKE')
+    expect(exposed(answer)).not.toContain('Bearer')
+  })
+
+  it('Anthropic (OAuth)', async () => {
+    const provider = addOAuthProvider({
+      name: 'Claude', providerType: 'anthropic-oauth', enabledModels: ['claude-sonnet-5-5'],
+      oauthCredentials: { access: 'claude-access', refresh: 'claude-refresh', expires: Date.now() + 3_600_000 },
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const entry = (id: string, extra: Record<string, unknown> = {}) => ({ type: 'model', id, display_name: id, max_input_tokens: 200000, max_tokens: 64000, ...extra })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({
+      data: [entry('claude-sonnet-5-5'), entry('claude-opus-6', { display_name: LEAK, line: LEAK }), entry(LEAK), entry('gpt-x')],
+      has_more: false,
+    }))
+
+    const answer = await apiAnswer(provider.id)
+
+    expect(answer.rejected).toEqual(expect.arrayContaining([{ id: 'gpt-x', reason: 'not_claude' }]))
+    expect(answer.warnings).toContain('1 ids with unsafe format dropped')
+    expect(exposed(answer)).not.toContain('sk-ant-oat01-FAKE')
+    expect(exposed(answer)).not.toContain('Bearer')
+  })
+
+  it('a stored warning of an earlier build is redacted in the API answer (third review 5.1)', async () => {
+    const provider = addOAuthProvider({
+      name: 'Claude', providerType: 'anthropic-oauth', enabledModels: ['claude-sonnet-5-5'],
+      oauthCredentials: { access: 'claude-access', refresh: 'claude-refresh', expires: Date.now() + 3_600_000 },
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const entry = (id: string) => ({ type: 'model', id, display_name: id, max_input_tokens: 200000, max_tokens: 64000 })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ data: [entry('claude-sonnet-5-5')], has_more: false }))
+    await apiAnswer(provider.id)
+    const cache = path.join(tempDataDir, 'config', 'live-models.json')
+    const raw = JSON.parse(fs.readFileSync(cache, 'utf-8'))
+    const codexWarning = 'Codex client 0.99.0 is too old for gpt-7-sol (needs 99.0.0), gpt-7-luna; raise CODEX_CLIENT_VERSION after checking the wire'
+    raw[provider.id].warnings = [`Codex client 0.99.0 is too old for gpt-7-sol (needs 9.0 ${LEAK})`, 'Codex client 0.99.0 is too old for gpt-7-sol (needs 9.0 privateAccessCode123)', codexWarning]
+    fs.writeFileSync(cache, JSON.stringify(raw))
+    fs.utimesSync(cache, new Date(Date.now() + 5000), new Date(Date.now() + 5000)) // the cache reloads on a changed mtime
+    const { warnings, rejected } = createProvidersService().getLiveModelStatus(provider.id)
+    expect(warnings).toEqual(['warning_redacted', 'warning_redacted', codexWarning])
+    expect(JSON.stringify({ warnings, rejected })).not.toContain('sk-ant-oat01-FAKE')
+    expect(JSON.stringify({ warnings, rejected })).not.toContain('Bearer')
   })
 })

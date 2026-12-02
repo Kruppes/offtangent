@@ -64,6 +64,13 @@ export interface StrandTaskNode {
   parentTaskId: string | null
   /** 0 for a task the strand started directly, +1 per delegation level. */
   depth: number
+  /**
+   * The task has sub-tasks in the strand tree. A fact about the tree, not
+   * about this response: `include=active` filters finished sub-tasks out and
+   * the node cap may drop children, yet the flag stays true. Clients treat it
+   * as a hint that children exist which they may not have (the Android app
+   * merges it as such; the web client recomputes parents from the nodes).
+   */
   hasChildren: boolean
   createdAt: string
   startedAt: string | null
@@ -234,7 +241,9 @@ function rowToNode(row: TaskTreeRow): StrandTaskNode {
  *
  * `include=active` keeps live (running / paused) and failed tasks plus the
  * ancestors needed to connect them — a failure never disappears silently.
- * `include=all` keeps everything, capped at `maxNodes`.
+ * `include=all` keeps everything, capped at `maxNodes`. The cap keeps live
+ * tasks with their ancestors, then the newest root branches; the oldest
+ * finished branches drop first (see `keepNewestBranches`).
  */
 export function buildStrandTaskTree(
   db: Database,
@@ -245,6 +254,148 @@ export function buildStrandTaskTree(
   const maxDepth = Math.max(0, Math.min(options.maxDepth ?? MAX_TASK_TREE_DEPTH, MAX_TASK_TREE_DEPTH))
   const maxNodes = Math.max(1, Math.min(options.maxNodes ?? MAX_TASK_TREE_NODES, MAX_TASK_TREE_NODES))
 
+  const collected = collectStrandTaskNodes(db, strandId, maxDepth)
+  let truncated = collected.truncated
+  const { ordered, nodes } = collected
+
+  let visible = ordered
+  if (include === 'active') {
+    const keep = new Set<string>()
+    for (const node of ordered) {
+      if (LIVE_STATUSES.has(node.status) || node.status === 'failed' || node.resultStatus === 'failed') {
+        // Keep the node and every ancestor so the branch stays connected.
+        let cursor: StrandTaskNode | undefined = node
+        const guard = new Set<string>()
+        while (cursor && !guard.has(cursor.id)) {
+          guard.add(cursor.id)
+          keep.add(cursor.id)
+          cursor = cursor.parentTaskId ? nodes.get(cursor.parentTaskId) : undefined
+        }
+      }
+    }
+    visible = ordered.filter(n => keep.has(n.id))
+  }
+
+  if (visible.length > maxNodes) {
+    truncated = true
+    visible = keepNewestBranches(visible, maxNodes, nodes)
+  }
+
+  const activeCount = visible.filter(n => LIVE_STATUSES.has(n.status)).length
+  return { strandId, include, tasks: visible, activeCount, truncated, maxDepth }
+}
+
+/**
+ * The given ids that belong to the strand's task tree, with their nodes.
+ *
+ * Same edges and depth limit as `buildStrandTaskTree`, but without the node
+ * cap: a membership check must not depend on which nodes a list view shows,
+ * otherwise a strand with more than `MAX_TASK_TREE_NODES` tasks rejects its
+ * own tasks.
+ */
+export function findStrandTasks(
+  db: Database,
+  strandId: string,
+  taskIds: readonly string[],
+): Map<string, StrandTaskNode> {
+  const { nodes } = collectStrandTaskNodes(db, strandId, MAX_TASK_TREE_DEPTH)
+  const found = new Map<string, StrandTaskNode>()
+  for (const id of taskIds) {
+    const node = nodes.get(id)
+    if (node) found.set(id, node)
+  }
+  return found
+}
+
+/**
+ * Cut a pre-ordered node list to `maxNodes`.
+ *
+ * Live (running / paused) tasks and their ancestors are pinned first, in both
+ * include modes: a cap must never hide work that is still going on. The rest
+ * of the budget goes to the NEWEST root branches; the oldest drop first.
+ * Branches stay whole; only when the newest remaining branch alone exceeds
+ * the budget is it entered, keeping its root and recursively its newest
+ * child branches. Should the pinned set alone exceed `maxNodes` (not a
+ * realistic load), the newest live branches win by the same rule. The result
+ * keeps the input (pre-order) order.
+ */
+function keepNewestBranches(
+  ordered: StrandTaskNode[],
+  maxNodes: number,
+  nodes: Map<string, StrandTaskNode>,
+): StrandTaskNode[] {
+  const visibleIds = new Set(ordered.map(n => n.id))
+  const pinned = new Set<string>()
+  for (const node of ordered) {
+    if (!LIVE_STATUSES.has(node.status)) continue
+    let cursor: StrandTaskNode | undefined = node
+    while (cursor && visibleIds.has(cursor.id) && !pinned.has(cursor.id)) {
+      pinned.add(cursor.id)
+      cursor = cursor.parentTaskId ? nodes.get(cursor.parentTaskId) : undefined
+    }
+  }
+  if (pinned.size > maxNodes) {
+    return fillNewestBranches(ordered.filter(n => pinned.has(n.id)), maxNodes, new Set())
+  }
+  return fillNewestBranches(ordered, maxNodes, pinned)
+}
+
+/** `keep` starts with the pinned ids; they cost no budget beyond `maxNodes - keep.size`. */
+function fillNewestBranches(ordered: StrandTaskNode[], maxNodes: number, keep: Set<string>): StrandTaskNode[] {
+  const visibleIds = new Set(ordered.map(n => n.id))
+  const childrenOf = new Map<string | null, StrandTaskNode[]>()
+  for (const node of ordered) {
+    const parent = node.parentTaskId && visibleIds.has(node.parentTaskId) ? node.parentTaskId : null
+    const list = childrenOf.get(parent) ?? []
+    list.push(node)
+    childrenOf.set(parent, list)
+  }
+  // Nodes of the branch not kept yet — what adding it whole would cost.
+  const unkeptSize = (node: StrandTaskNode): number => {
+    let size = keep.has(node.id) ? 0 : 1
+    for (const child of childrenOf.get(node.id) ?? []) size += unkeptSize(child)
+    return size
+  }
+  const addSubtree = (node: StrandTaskNode): void => {
+    keep.add(node.id)
+    for (const child of childrenOf.get(node.id) ?? []) addSubtree(child)
+  }
+  /** Spends at most `budget` on the newest sibling branches; returns what it spent. */
+  const fill = (siblings: StrandTaskNode[], budget: number): number => {
+    let left = budget
+    for (let i = siblings.length - 1; i >= 0 && left > 0; i--) {
+      const branch = siblings[i]!
+      const cost = unkeptSize(branch)
+      if (cost <= left) {
+        addSubtree(branch)
+        left -= cost
+        continue
+      }
+      if (keep.has(branch.id)) {
+        // Pinned branch: its root is already paid for, fill its newest children.
+        left -= fill(childrenOf.get(branch.id) ?? [], left)
+      } else if (left === budget) {
+        keep.add(branch.id)
+        left -= 1
+        left -= fill(childrenOf.get(branch.id) ?? [], left)
+      }
+      break
+    }
+    return budget - left
+  }
+  fill(childrenOf.get(null) ?? [], Math.max(0, maxNodes - keep.size))
+  return ordered.filter(n => keep.has(n.id))
+}
+
+interface CollectedStrandTasks {
+  /** Pre-order: roots and siblings ascending by createdAt. */
+  ordered: StrandTaskNode[]
+  nodes: Map<string, StrandTaskNode>
+  /** True when the depth limit dropped something. */
+  truncated: boolean
+}
+
+function collectStrandTaskNodes(db: Database, strandId: string, maxDepth: number): CollectedStrandTasks {
   const byId = new Map<string, TaskTreeRow>()
   for (const row of tasksBySessionLineage(db, strandId)) byId.set(row.id, row)
 
@@ -263,9 +414,7 @@ export function buildStrandTaskTree(
     frontier = next
   }
 
-  if (byId.size === 0) {
-    return { strandId, include, tasks: [], activeCount: 0, truncated: false, maxDepth }
-  }
+  if (byId.size === 0) return { ordered: [], nodes: new Map(), truncated: false }
 
   // Resolve the parent of every collected task. The task edge wins (it is
   // explicit); the session edge is the fallback for rows written before the
@@ -347,31 +496,7 @@ export function buildStrandTaskTree(
   }
   walk(null)
 
-  let visible = ordered
-  if (include === 'active') {
-    const keep = new Set<string>()
-    for (const node of ordered) {
-      if (LIVE_STATUSES.has(node.status) || node.status === 'failed' || node.resultStatus === 'failed') {
-        // Keep the node and every ancestor so the branch stays connected.
-        let cursor: StrandTaskNode | undefined = node
-        const guard = new Set<string>()
-        while (cursor && !guard.has(cursor.id)) {
-          guard.add(cursor.id)
-          keep.add(cursor.id)
-          cursor = cursor.parentTaskId ? nodes.get(cursor.parentTaskId) : undefined
-        }
-      }
-    }
-    visible = ordered.filter(n => keep.has(n.id))
-  }
-
-  if (visible.length > maxNodes) {
-    truncated = true
-    visible = visible.slice(0, maxNodes)
-  }
-
-  const activeCount = visible.filter(n => LIVE_STATUSES.has(n.status)).length
-  return { strandId, include, tasks: visible, activeCount, truncated, maxDepth }
+  return { ordered, nodes, truncated }
 }
 
 /**

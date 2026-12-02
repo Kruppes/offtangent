@@ -128,6 +128,14 @@ const WRITE_SITES: Record<string, { class: WriteClass; why: string }> = {
     class: 'infrastructure',
     why: 'Migration probe row plus the FTS triggers/rebuild. Copies existing rows, adds no text of its own.',
   },
+  'core/src/tool-calls-fts.ts#ensureToolCallsFts': {
+    class: 'infrastructure',
+    why: 'FTS triggers on `tool_calls`: index tokens of a bounded prefix of the input/output that `logToolCall` already stored behind the tool boundary. Adds no text of its own; update and delete triggers keep the index in step with the row.',
+  },
+  'core/src/tool-calls-fts.ts#backfillToolCallsFtsBatch': {
+    class: 'infrastructure',
+    why: 'One-time backfill of the same index for rows that predate it: copies tokens of existing `tool_calls` rows and moves its cursor in `schema_backfills`.',
+  },
   'core/src/offtangent-schema.ts#before': {
     class: 'infrastructure',
     why: 'Table rebuild of `captures` during a migration: copies the existing rows column by column.',

@@ -199,6 +199,13 @@ export interface RetrySettingsContract {
   enabled: boolean
   maxRetries: number
   baseDelayMs: number
+  /**
+   * Optional transport-level retries per LLM request of a background task /
+   * sub-agent (pi-ai `maxRetries`, capped at 4). Unset = 4 for local
+   * providers (bridges a 4-5 s oMLX reload), 2 for cloud providers. Chat keeps
+   * at most one transport retry regardless; `enabled: false` disables both.
+   */
+  taskTransportRetries?: number
 }
 
 export const DEFAULT_WATCHDOG_SETTINGS: WatchdogSettingsContract = {
@@ -252,6 +259,27 @@ export interface TasksVerificationSettingsContract {
   providerId: string
 }
 
+/**
+ * Goal mode evaluator (Spec v2 §5). There is deliberately no evaluator
+ * provider setting: the evaluator always runs on the task's own provider
+ * (operator decision 2026-11-20, override refused).
+ */
+export interface TasksGoalSettingsContract {
+  /**
+   * Private tasks on a cloud provider: `redacted` sends the minimal redacted
+   * field set to the SAME provider; `local_only` evaluates locally or lets the
+   * check decide alone.
+   */
+  privateEvaluation: 'redacted' | 'local_only'
+  /** Owner overrides of the goal defaults; null = built-in default (10 USD / 5 USD cron / 3 rounds). */
+  defaultBudgetUsd?: number | null
+  defaultBudgetUsdCron?: number | null
+  /** 1–5. */
+  defaultMaxRounds?: number | null
+  /** 1–8, pool for goal checks + evaluator calls (§10); null = default 1. */
+  maxConcurrentChecks?: number | null
+}
+
 export interface TasksSettingsContract {
   defaultProvider: string
   maxDurationMinutes: number
@@ -286,6 +314,7 @@ export interface TasksSettingsContract {
    * empty string uses the task's own provider.
    */
   verification: TasksVerificationSettingsContract
+  goal: TasksGoalSettingsContract
   /**
    * Thinking level used for background task agents, the task runner's loop
    * detection calls, and internal background jobs (fact extraction, memory
@@ -827,6 +856,9 @@ export const DEFAULT_SETTINGS_CONTRACT: SettingsContract = {
       enabled: true,
       providerId: '',
     },
+    goal: {
+      privateEvaluation: 'redacted',
+    },
     backgroundThinkingLevel: 'off',
   },
   tts: {
@@ -960,6 +992,7 @@ export function normalizeSettingsContract(input: DeepPartial<SettingsContract> |
       enabled: source.retry?.enabled ?? DEFAULT_SETTINGS_CONTRACT.retry.enabled,
       maxRetries: source.retry?.maxRetries ?? DEFAULT_SETTINGS_CONTRACT.retry.maxRetries,
       baseDelayMs: source.retry?.baseDelayMs ?? DEFAULT_SETTINGS_CONTRACT.retry.baseDelayMs,
+      ...(source.retry?.taskTransportRetries !== undefined ? { taskTransportRetries: source.retry.taskTransportRetries } : {}),
     },
     telegram: {
       enabled: source.telegram?.enabled ?? DEFAULT_SETTINGS_CONTRACT.telegram.enabled,
@@ -1052,6 +1085,12 @@ export function normalizeSettingsContract(input: DeepPartial<SettingsContract> |
       verification: {
         enabled: source.tasks?.verification?.enabled ?? DEFAULT_SETTINGS_CONTRACT.tasks.verification.enabled,
         providerId: source.tasks?.verification?.providerId ?? DEFAULT_SETTINGS_CONTRACT.tasks.verification.providerId,
+      },
+      goal: {
+        // Unknown values fail closed to the stricter mode.
+        privateEvaluation: source.tasks?.goal?.privateEvaluation === undefined
+          ? DEFAULT_SETTINGS_CONTRACT.tasks.goal.privateEvaluation
+          : source.tasks.goal.privateEvaluation === 'redacted' ? 'redacted' : 'local_only',
       },
       backgroundThinkingLevel: normalizeThinkingLevel(
         source.tasks?.backgroundThinkingLevel,

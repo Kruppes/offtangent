@@ -71,7 +71,7 @@ to the input field) is populated automatically on bot startup via
 | `/start`    | Welcome message. Registers you as `pending` on first use.                   |
 | `/help`     | List all available slash commands.                                          |
 | `/new`      | Summarize the current session, persist it, and start a fresh conversation.  |
-| `/stop`     | Abort the current agent turn and clear queued messages. (alias `/kill`)     |
+| `/stop`     | Abort the current agent turn of this chat's strand and clear queued messages. Turns in other strands (e.g. a parallel web strand) keep running. (alias `/kill`) |
 | `/tasks`    | Show running and recent background tasks (read-only).                       |
 | `/cronjobs` | Show configured cronjobs and their next run time. (alias `/cron`)           |
 | `/model`    | Show or switch the active provider and model. (alias `/provider`)           |

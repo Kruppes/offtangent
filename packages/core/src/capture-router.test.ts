@@ -740,12 +740,12 @@ describe('declaresSelfNote', () => {
 
 
 describe('Main orchestration versus explicit specialist direct chats', () => {
-  it.each([null, 'main', 'samplebot'])('topic-only model selection does not pick a specialist; explicit %s is respected', personaHint => {
+  it.each([null, 'main', 'writer'])('topic-only model selection does not pick a specialist; explicit %s is respected', personaHint => {
     const data = input({
-      personas: ['main', 'samplebot'], defaultPersona: 'samplebot',
-      capture: { ...input().capture, text: 'Draft a samplebot post about AI', personaHint },
+      personas: ['main', 'writer'], defaultPersona: 'writer',
+      capture: { ...input().capture, text: 'Draft a Newsletter post about AI', personaHint },
     })
-    const result = parseRouterOutput(JSON.stringify({ action: 'new_strand', newStrand: { title: 'samplebot post', personaId: 'samplebot', tags: [] }, confidence: 0.9 }), data)
+    const result = parseRouterOutput(JSON.stringify({ action: 'new_strand', newStrand: { title: 'Newsletter post', personaId: 'writer', tags: [] }, confidence: 0.9 }), data)
     expect(result.ok).toBe(true)
     if (!result.ok) throw new Error(result.error)
     expect(result.proposal.newStrand?.personaId).toBe(personaHint ?? 'main')

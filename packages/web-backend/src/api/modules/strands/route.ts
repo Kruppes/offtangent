@@ -12,8 +12,11 @@
  *        escaped, parameterised `LIKE` substring match on the message text).
  *        Trimmed length 2..200, otherwise 400 `invalid_q`; blank = no search.
  *        It resolves to an id set like the chips, so it combines with every
- *        other filter, keeps the list order (pinned, then latest activity)
- *        and paginates with limit/offset exactly. A strand found through a
+ *        other filter and paginates with limit/offset exactly. Hits are
+ *        ranked by class before LIMIT/OFFSET: title, then tag name or
+ *        visible preview, then message content only; inside a class the
+ *        list order holds (pinned, then latest activity, id as tiebreaker).
+ *        Without `q` the order is unchanged. A strand found through a
  *        message carries `matchSnippet`: a plain-text excerpt (no markup) of
  *        its best ranked matching message. Title-only hits have none.
  *        `attention=1` / `unread=1` are server side filters (the two chips of

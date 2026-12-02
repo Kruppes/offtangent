@@ -203,9 +203,23 @@ The `TaskScheduler` (`packages/core/src/task-scheduler.ts`) holds the loop. On `
 
 - **24-hour wake-up cap.** Node's `setTimeout` overflows at ~24.8 days and fires immediately. The scheduler caps each timer at 24h and re-evaluates from disk on wake-up — so a cronjob set to fire in 90 days actually arms 90 short timers in sequence, each one re-reading the row in case it was disabled or edited in between.
 - **55-second deduplication cooldown.** If the scheduler fires a job whose `last_run_at` is less than 55 seconds ago — typically because the server restarted within the same cron minute — the firing is skipped. Without this, `nodemon`-style watch reloads or container restarts would double-fire jobs that had just run.
-- **5-second past-due grace.** If the calculated next-run time is more than 5 seconds in the past at startup (e.g. the host was offline through a scheduled tick), that tick is *skipped*, not fired retroactively. Cronjobs are best-effort; missed runs do not stack up.
+- **Catch-up of missed slots.** A slot that could not fire because the server was down, restarting, paused by a deploy or stalled is caught up once, within a window. See [Missed slots and catch-up](#missed-slots-and-catch-up) below.
 
 When a `task`-type cronjob fires, the scheduler creates a `tasks` row with `trigger_type: 'cronjob'` and `trigger_source_id: <cronjob id>`, then hands it to the same `TaskRunner` that handles user/agent-initiated tasks. `last_run_at`, `last_run_task_id`, and `last_run_status` on the `scheduled_tasks` row are updated as the task progresses, so the UI and `list_cronjobs` always show the most recent run.
+
+### Missed slots and catch-up
+
+Every cronjob remembers the last slot it accounted for (`scheduled_tasks.last_slot_at`). The scheduler looks for missed slots at three occasions: at startup, when a cronjob is re-enabled (`enabled` 0→1, also through `PUT /api/cronjobs/:id`), and when a timer fires more than 2 minutes late (the process was alive but stalled). The rules (`packages/core/src/cron-catchup.ts`):
+
+- **Only the most recent missed slot counts.** Older missed slots are never run; they are only counted in the report.
+- **Window.** The slot is caught up if it is at most `catchup_window_minutes` old (default 180, maximum 10080, `0` = never catch up). An older slot is not run but reported as *finally missed*.
+- **No flood.** If the next regular slot is less than 30 minutes away, the missed slot is dropped silently (an `*/15` job just waits for its next run). Catch-up runs start one after the other, 30 seconds apart, oldest slot first.
+- **Exactly once.** The slot is written to `last_slot_at` with a compare-and-set *before* the run starts. Three restarts in ten minutes give one catch-up run, not three; a regular run that already covered the slot wins.
+- **Paused stays paused.** Disabled cronjobs are never caught up or reported.
+- **The run knows it is late.** A caught-up `task` run gets a machine-readable first line, e.g. `<catchup scheduled_for="2026-11-20T08:30:00+01:00" started_at="2026-11-20T09:05:12+01:00" delay_minutes="35" trigger="startup"/>` (local time with offset; `trigger` is `startup`, `reactivation` or `late_timer`), followed by the normal prompt. A caught-up reminder (`injection`) is delivered with a short prefix such as "(Nachgeholt – Soll 20.11. 08:30, 35 min verspätet)".
+- **One report per occasion.** Everything caught up or finally missed at one occasion is bundled into one `cron_report` feed item (with push doorbell) and one Telegram message through the `main` bot, each line with its scheduled time.
+
+The window is set per cronjob with `catchup_window_minutes` on `create_cronjob` / `edit_cronjob` or `catchupWindowMinutes` on `POST`/`PUT /api/cronjobs` (`null` = default). `list_cronjobs` and `get_cronjob` show the effective window.
 
 ### Cron expressions
 

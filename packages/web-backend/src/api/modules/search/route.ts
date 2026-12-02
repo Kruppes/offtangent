@@ -45,7 +45,7 @@
  */
 import { createHash } from 'node:crypto'
 import { Router, type Response } from 'express'
-import type { Database } from '@axiom/core'
+import { readDbFor, ReadQueryTimeoutError, type Database, type ReadDb } from '@axiom/core'
 import { jwtMiddleware, type AuthenticatedRequest } from '../../../auth.js'
 import { resolveAgentId } from '../../../persona-request.js'
 import { perUserRateLimit } from '../../rate-limit.js'
@@ -192,10 +192,10 @@ function isoUtc(value: string): string {
  * only. Without the cursor message in the ranking, fall back to the
  * (score, id) keyset of W6b.
  */
-function ftsPage(
-  db: Database,
+async function ftsPage(
+  db: ReadDb,
   input: { ftsQuery: string; filters: string; filterParams: unknown[]; bound: number; cursor: SearchCursor | null; take: number },
-): HitRow[] {
+): Promise<HitRow[]> {
   const { ftsQuery, filters, filterParams, bound, cursor, take } = input
   const ranked = `
     WITH ranked AS (
@@ -210,27 +210,25 @@ function ftsPage(
   const baseParams = [ftsQuery, ...filterParams, bound]
   let keys: Array<{ score: number; messageId: number }>
   if (!cursor) {
-    keys = db.prepare(`${ranked} SELECT score, messageId FROM ordered ORDER BY pos LIMIT ?`)
-      .all(...baseParams, take) as typeof keys
+    keys = await db.all(`${ranked} SELECT score, messageId FROM ordered ORDER BY pos LIMIT ?`, [...baseParams, take], FTS_READ)
   } else {
-    const at = db.prepare(`${ranked} SELECT pos FROM ordered WHERE messageId = ?`)
-      .get(...baseParams, cursor.id) as { pos: number } | undefined
+    const at = await db.get<{ pos: number }>(`${ranked} SELECT pos FROM ordered WHERE messageId = ?`, [...baseParams, cursor.id], FTS_READ)
     keys = at
-      ? db.prepare(`${ranked} SELECT score, messageId FROM ordered WHERE pos > ? ORDER BY pos LIMIT ?`)
-        .all(...baseParams, at.pos, take) as typeof keys
-      : db.prepare(`${ranked} SELECT score, messageId FROM ordered WHERE (score > ? OR (score = ? AND messageId < ?)) ORDER BY pos LIMIT ?`)
-        .all(...baseParams, cursor.r!, cursor.r!, cursor.id, take) as typeof keys
+      ? await db.all(`${ranked} SELECT score, messageId FROM ordered WHERE pos > ? ORDER BY pos LIMIT ?`, [...baseParams, at.pos, take], FTS_READ)
+      : await db.all(`${ranked} SELECT score, messageId FROM ordered WHERE (score > ? OR (score = ? AND messageId < ?)) ORDER BY pos LIMIT ?`, [...baseParams, cursor.r!, cursor.r!, cursor.id, take], FTS_READ)
   }
   if (keys.length === 0) return []
   const ids = keys.map(k => k.messageId)
-  const details = db.prepare(
+  const details = await db.all<Omit<HitRow, 'score'>>(
     `SELECT cm.id AS messageId, cm.session_id AS strandId, s.title AS strandTitle, cm.role AS role,
             snippet(chat_messages_fts, 0, ?, ?, '…', 16) AS raw, cm.timestamp AS timestamp
        FROM chat_messages_fts
        JOIN chat_messages cm ON cm.id = chat_messages_fts.rowid
        JOIN sessions s ON s.id = cm.session_id
       WHERE chat_messages_fts MATCH ? AND cm.id IN (${ids.map(() => '?').join(',')})`,
-  ).all(MARK_OPEN, MARK_CLOSE, ftsQuery, ...ids) as Array<Omit<HitRow, 'score'>>
+    [MARK_OPEN, MARK_CLOSE, ftsQuery, ...ids],
+    FTS_READ,
+  )
   const byId = new Map(details.map(row => [row.messageId, row]))
   return keys.flatMap((k) => {
     const row = byId.get(k.messageId)
@@ -238,12 +236,15 @@ function ftsPage(
   })
 }
 
-export function searchMessages(
+const FTS_READ = { label: 'message search' }
+
+export async function searchMessages(
   db: Database,
   userId: number,
   q: string,
   options: { limit: number; agentId?: string; includeArchived: boolean; cursor?: string },
-): SearchResult {
+): Promise<SearchResult> {
+  const read = readDbFor(db)
   const fingerprint = searchFingerprint(q, options)
   let cursor: SearchCursor | null = null
   if (options.cursor !== undefined) {
@@ -270,8 +271,9 @@ export function searchMessages(
     // The ranking of page 1 is frozen to the messages that existed for it.
     bound = cursor?.b ?? ((db.prepare('SELECT MAX(id) AS id FROM chat_messages').get() as { id: number | null } | undefined)?.id ?? 0)
     try {
-      rows = ftsPage(db, { ftsQuery, filters, filterParams, bound, cursor, take })
+      rows = await ftsPage(read, { ftsQuery, filters, filterParams, bound, cursor, take })
     } catch (err) {
+      if (err instanceof ReadQueryTimeoutError) throw err
       // toFtsPrefixQuery never yields a malformed expression, so this is a
       // missing or unusable index: answer from the LIKE fallback below.
       console.warn('[search] FTS unavailable, using LIKE fallback:', (err as Error).message)
@@ -298,7 +300,7 @@ export function searchMessages(
       }
     })
   } else {
-    const likeRows = db.prepare(
+    const likeRows = await read.all<HitRow>(
       `SELECT cm.id AS messageId, cm.session_id AS strandId, s.title AS strandTitle, cm.role AS role,
               cm.content AS raw, cm.timestamp AS timestamp
          FROM chat_messages cm
@@ -306,7 +308,9 @@ export function searchMessages(
         WHERE cm.content LIKE ? ESCAPE '\\' AND ${filters}${cursor ? ' AND cm.id < ?' : ''}
         ORDER BY cm.id DESC
         LIMIT ?`,
-    ).all(`%${escapeLike(q)}%`, ...filterParams, ...(cursor ? [cursor.id] : []), take) as HitRow[]
+      [`%${escapeLike(q)}%`, ...filterParams, ...(cursor ? [cursor.id] : []), take],
+      { label: 'message search (substring)' },
+    )
     keys = likeRows.map(row => ({ id: row.messageId }))
     hits = likeRows.map((row) => {
       const snippet = excerptAround(row.raw ?? '', q)
@@ -376,7 +380,7 @@ export function createSearchRouter(options: { db: Database }): Router {
   router.get(
     '/',
     perUserRateLimit({ windowMs: 60_000, max: SEARCH_PER_MINUTE, code: 'search_rate_limited' }),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const parsed = parseMessageSearchQuery(req.query as Record<string, unknown>)
       if (!parsed.ok) {
         res.status(400).json({ error: parsed.error, code: parsed.code })
@@ -384,7 +388,7 @@ export function createSearchRouter(options: { db: Database }): Router {
       }
       try {
         const { q, ...rest } = parsed.value
-        res.json(searchMessages(options.db, req.user!.userId, q, rest))
+        res.json(await searchMessages(options.db, req.user!.userId, q, rest))
       } catch (err) {
         if (err instanceof SearchCursorError) {
           res.status(400).json({ error: 'Invalid cursor', code: 'invalid_cursor' })

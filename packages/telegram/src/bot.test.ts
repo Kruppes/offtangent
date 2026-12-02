@@ -135,18 +135,27 @@ async function* stallThenErrorStream(): AsyncGenerator<ResponseChunk> {
   yield { type: 'error', error: 'invalid_api_key' }
 }
 
+/**
+ * Strand turn chains (2026-11-22): every Telegram turn names the strand the
+ * bot resolved for it, so the agent receives that session id explicitly.
+ */
+const TELEGRAM_STRAND = expect.stringMatching(/^session-mock-/)
+
 function createMockAgentCore(): AgentCore {
+  const mockSession = (_userId: string, _source?: string) => ({
+    id: `session-mock-${Date.now()}`,
+    userId: _userId,
+    source: _source ?? 'telegram',
+    startedAt: Date.now(),
+    lastActivity: Date.now(),
+    messageCount: 0,
+    summaryWritten: false,
+    restored: false,
+  })
   const mockSessionManager = {
-    getOrCreateSession: vi.fn((_userId: string, _source?: string) => ({
-      id: `session-mock-${Date.now()}`,
-      userId: _userId,
-      source: _source ?? 'telegram',
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-      messageCount: 0,
-      summaryWritten: false,
-      restored: false,
-    })),
+    getOrCreateSession: vi.fn((_userId: string, _source?: string) => mockSession(_userId, _source)),
+    resolveSession: vi.fn((_userId: string, _source?: string) => mockSession(_userId, _source)),
+    getSession: vi.fn(() => undefined),
   }
   return {
     sendMessage: vi.fn(),
@@ -733,7 +742,8 @@ describe('TelegramBot', () => {
         'Hello\nworld',
         'telegram',
         undefined,
-        'main'
+        'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -981,6 +991,81 @@ describe('TelegramBot', () => {
       expect(vi.mocked(agentCore.sendMessage).mock.calls.map((c) => c[1])).toEqual(['First task', 'late'])
     })
 
+    it('matrix (round 2): /stop while an interjection is unsettled stops it; its later fallback neither runs nor claims it waits', async () => {
+      let settle!: (delivered: boolean) => void
+      const { bot, handler, release } = setup(() => ({
+        accepted: true, turnId: 'turn-1', settled: new Promise<boolean>((r) => { settle = r }),
+      }))
+      await handler(createMockContext({ message: { text: 'First task', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      const second = createMockContext({ message: { text: 'nimm Variante B', message_id: 2 } })
+      await handler(second)
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(bot.getQueueDepth()).toBe(1)
+      const stopCtx = createMockContext({ message: { text: '/stop', message_id: 3 } })
+      await (bot.getBot() as unknown as MockBotInternals)._commandHandlers.get('stop')!(stopCtx)
+      expect(stopCtx.reply).toHaveBeenCalledWith('⛔ Aborted. 1 messages removed from queue.', { parse_mode: 'HTML' })
+      settle(false)
+      release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(replies(second).join('\n')).not.toMatch(/[Ww]artet/)
+      expect(vi.mocked(agentCore.sendMessage).mock.calls.map((c) => c[1])).toEqual(['First task'])
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
+    it('review3 (deploy condition 2): /stop of an unresolved steer gate after the first turn ended lets a post-stop batch run', async () => {
+      let settle!: (delivered: boolean) => void
+      const { bot, handler, release } = setup(() => ({
+        accepted: true, turnId: 'turn-1', settled: new Promise<boolean>(resolve => { settle = resolve }),
+      }))
+      await handler(createMockContext({ message: { text: 'before', message_id: 301 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await handler(createMockContext({ message: { text: 'unresolved steer', message_id: 302 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      // The first run ended while the reserved steer is still unsettled.
+      await (bot.getBot() as unknown as MockBotInternals)._commandHandlers.get('stop')!(
+        createMockContext({ message: { text: '/stop', message_id: 303 } }),
+      )
+      await handler(createMockContext({ message: { text: 'post stop', message_id: 304 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      const sentBeforeSettlingOldGate = vi.mocked(agentCore.sendMessage).mock.calls.map(c => c[1])
+      settle(false)
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(sentBeforeSettlingOldGate).toEqual(['before', 'post stop'])
+    })
+
+    it('review3 (deploy condition 2): after the cancelled gate wait, a late fallback of the stopped steer neither runs it nor says it waits', async () => {
+      let settle!: (delivered: boolean) => void
+      const { bot, handler, release } = setup(() => ({
+        accepted: true, turnId: 'turn-1', settled: new Promise<boolean>(resolve => { settle = resolve }),
+      }))
+      await handler(createMockContext({ message: { text: 'before', message_id: 311 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      const steerCtx = createMockContext({ message: { text: 'stopped steer', message_id: 312 } })
+      await handler(steerCtx)
+      await vi.advanceTimersByTimeAsync(2500)
+      release()
+      await flushAsyncWork()
+      await (bot.getBot() as unknown as MockBotInternals)._commandHandlers.get('stop')!(
+        createMockContext({ message: { text: '/stop', message_id: 313 } }),
+      )
+      await handler(createMockContext({ message: { text: 'post stop', message_id: 314 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      settle(false)
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(vi.mocked(agentCore.sendMessage).mock.calls.map(c => c[1])).toEqual(['before', 'post stop'])
+      expect(replies(steerCtx).some((text: string) => text.includes('Wartet'))).toBe(false)
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
     it('REVIEW-S1-D finding 1: a refused steer keeps its reserved place ahead of a message queued meanwhile', async () => {
       let settle!: (delivered: boolean) => void
       let offered = 0
@@ -1142,6 +1227,355 @@ describe('TelegramBot', () => {
     })
   })
 
+  describe('strand turn chains (2026-11-22)', () => {
+    const WEB_STRAND = 'session-web-strand'
+
+    /**
+     * Agent whose streams block per strand until released. The strand is the
+     * explicit session id (6th sendMessage argument); every Telegram turn
+     * must carry one.
+     */
+    function blockingAgent() {
+      // A real session manager keeps the active Telegram session stable.
+      const sessions = agentCore.getSessionManager() as any
+      const stable = { id: 'session-mock-telegram', userId: 'telegram-12345', source: 'telegram', startedAt: 0, lastActivity: 0, messageCount: 0, summaryWritten: false, restored: false }
+      sessions.getOrCreateSession.mockReturnValue(stable)
+      sessions.resolveSession.mockReturnValue(stable)
+      const releases = new Map<string, () => void>()
+      vi.mocked(agentCore.sendMessage).mockImplementation(((..._args: unknown[]) => {
+        const strand = String(_args[5])
+        const gate = new Promise<void>((resolve) => { releases.set(strand, resolve) })
+        return (async function* (): AsyncGenerator<ResponseChunk> {
+          yield { type: 'text', text: `working in ${strand}` }
+          await gate
+          yield { type: 'done' }
+        })()
+      }) as any)
+      return releases
+    }
+
+    function botWithRunner() {
+      const runner = new TurnRunner({ getAgent: () => agentCore } as any)
+      const bot = new TelegramBot({ agentCore, config: defaultConfig, turnRunner: runner })
+      const underlying = bot.getBot() as unknown as MockBotInternals
+      return { runner, bot, underlying }
+    }
+
+    function startWebTurn(runner: TurnRunner) {
+      return runner.startTurn({
+        userId: null,
+        agentUserId: 'telegram-12345',
+        sessionId: WEB_STRAND,
+        explicitSessionId: WEB_STRAND,
+        agentId: 'main',
+        text: 'web work',
+        source: 'web',
+      })
+    }
+
+    it('a Telegram turn names its strand and starts while a web strand of the same persona is running', async () => {
+      const releases = blockingAgent()
+      const { runner, underlying } = botWithRunner()
+
+      startWebTurn(runner)
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+
+      await underlying._handlers.get('message:text')!(createMockContext({ message: { text: 'from telegram', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+
+      // Not queued behind the web strand: the agent already runs both.
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(2)
+      const telegramCall = vi.mocked(agentCore.sendMessage).mock.calls[1] as unknown[]
+      expect(telegramCall[1]).toBe('from telegram')
+      expect(telegramCall[5]).toBe('session-mock-telegram')
+
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+    })
+
+    it('/stop aborts only the strand of this chat; the parallel web strand keeps running', async () => {
+      const releases = blockingAgent()
+      const { runner, bot, underlying } = botWithRunner()
+
+      startWebTurn(runner)
+      await underlying._handlers.get('message:text')!(createMockContext({ message: { text: 'telegram work', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(2)
+      const telegramStrand = String((vi.mocked(agentCore.sendMessage).mock.calls[1] as unknown[])[5])
+
+      const stopCtx = createMockContext({ message: { text: '/stop', message_id: 2 } })
+      await underlying._commandHandlers.get('stop')!(stopCtx)
+
+      expect(agentCore.abort).toHaveBeenCalledTimes(1)
+      expect(agentCore.abort).toHaveBeenCalledWith({ sessionId: telegramStrand, agentId: 'main' })
+      expect(stopCtx.reply).toHaveBeenCalledWith('Task aborted. No queued messages.', { parse_mode: 'HTML' })
+      // The web strand's turn is still live in the runner.
+      expect(runner.hasActiveTurn('telegram-12345')).toBe(true)
+
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
+    it('/stop while the run still awaits the typing action keeps the stopped message away from the model (review 2026-11-22, finding 3)', async () => {
+      const { runner, bot, underlying } = botWithRunner()
+      let unblock!: () => void
+      const typing = new Promise<void>(resolve => { unblock = resolve })
+      const context = createMockContext({ replyWithChatAction: vi.fn(() => typing) })
+      vi.mocked(agentCore.sendMessage).mockImplementation((() => doneOnlyStream()) as any)
+
+      await underlying._handlers.get('message:text')!(context)
+      await vi.advanceTimersByTimeAsync(2500)
+      // The run is processing and parked in `await replyWithChatAction`.
+      expect(bot.getQueueDepth()).toBe(1)
+      const stopCtx = createMockContext({ message: { text: '/stop', message_id: 2 } })
+      await underlying._commandHandlers.get('stop')!(stopCtx)
+      expect(stopCtx.reply).toHaveBeenCalledWith('Task aborted. No queued messages.', { parse_mode: 'HTML' })
+
+      unblock()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).not.toHaveBeenCalled()
+      expect(runner.hasActiveTurn('telegram-12345')).toBe(false)
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
+    it('review adversarial (round 2): after stopped processing fully drained, the next new message runs', async () => {
+      const { bot, underlying } = botWithRunner()
+      let unblock!: () => void
+      const typing = new Promise<void>(resolve => { unblock = resolve })
+      const handler = underlying._handlers.get('message:text')!
+      vi.mocked(agentCore.sendMessage).mockImplementation((() => doneOnlyStream()) as any)
+      await handler(createMockContext({ replyWithChatAction: vi.fn(() => typing) }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await underlying._commandHandlers.get('stop')!(createMockContext({ message: { text: '/stop', message_id: 2 } }))
+      unblock()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(bot.getQueueDepth()).toBe(0)
+      await handler(createMockContext({ message: { text: 'new after drain', message_id: 3 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+    })
+
+    it('review adversarial (round 2, finding B): a message sent after /stop is not discarded with the stopped turn', async () => {
+      const { bot, underlying } = botWithRunner()
+      let unblock!: () => void
+      const typing = new Promise<void>(resolve => { unblock = resolve })
+      const first = createMockContext({ replyWithChatAction: vi.fn(() => typing) })
+      vi.mocked(agentCore.sendMessage).mockImplementation((() => doneOnlyStream()) as any)
+      const handler = underlying._handlers.get('message:text')!
+      await handler(first)
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(bot.getQueueDepth()).toBe(1)
+      await underlying._commandHandlers.get('stop')!(createMockContext({ message: { text: '/stop', message_id: 2 } }))
+      const second = createMockContext({ message: { text: 'new after stop', message_id: 3 } })
+      await handler(second)
+      await vi.advanceTimersByTimeAsync(2500)
+      unblock()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+      expect(agentCore.sendMessage).toHaveBeenCalledWith('telegram-12345', 'new after stop', 'telegram', undefined, 'main', expect.any(String))
+    })
+
+    it('round 2, finding B: a message sent after /stop while the stopped turn still streams runs and is answered; the stopped turn stays silent', async () => {
+      const { bot, underlying } = botWithRunner()
+      const api = (bot.getBot() as any).api
+      let releaseFirst!: () => void
+      const firstDone = new Promise<void>((resolve) => { releaseFirst = resolve })
+      vi.mocked(agentCore.sendMessage)
+        .mockImplementationOnce((async function* (): AsyncGenerator<ResponseChunk> {
+          yield { type: 'text', text: 'stopped answer' }
+          await firstDone
+          yield { type: 'done' }
+        }) as any)
+        .mockImplementation((() => textStream('answer after stop')) as any)
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ message: { text: 'first', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+
+      const stopCtx = createMockContext({ message: { text: '/stop', message_id: 2 } })
+      await underlying._commandHandlers.get('stop')!(stopCtx)
+      expect(stopCtx.reply).toHaveBeenCalledWith('Task aborted. No queued messages.', { parse_mode: 'HTML' })
+      // Sent while the stopped run still winds down (its stream has not ended).
+      await handler(createMockContext({ message: { text: 'after stop', message_id: 3 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+
+      releaseFirst()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(agentCore.sendMessage).mock.calls[1]![1]).toBe('after stop')
+      const sent = (api.sendMessage.mock.calls as unknown[][]).map(call => String(call[1]))
+      expect(sent).toContain('answer after stop')
+      expect(sent).not.toContain('stopped answer')
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
+    it('round 2, finding B: a second /stop stops the message sent after the first one', async () => {
+      const { bot, underlying } = botWithRunner()
+      let unblock!: () => void
+      const typing = new Promise<void>(resolve => { unblock = resolve })
+      vi.mocked(agentCore.sendMessage).mockImplementation((() => doneOnlyStream()) as any)
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ replyWithChatAction: vi.fn(() => typing) }))
+      await vi.advanceTimersByTimeAsync(2500)
+      const stop = underlying._commandHandlers.get('stop')!
+      await stop(createMockContext({ message: { text: '/stop', message_id: 2 } }))
+      await handler(createMockContext({ message: { text: 'after first stop', message_id: 3 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      // The second message is queued behind the still-parked stopped run.
+      const secondStop = createMockContext({ message: { text: '/stop', message_id: 4 } })
+      await stop(secondStop)
+      expect(secondStop.reply).toHaveBeenCalledWith('⛔ Aborted. 1 messages removed from queue.', { parse_mode: 'HTML' })
+      unblock()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).not.toHaveBeenCalled()
+      expect(bot.getQueueDepth()).toBe(0)
+    })
+
+    it('matrix (round 2): a message sent after /stop is never steered into the stopped, still streaming run; it runs as its own turn', async () => {
+      const releases = blockingAgent()
+      const { bot, underlying } = botWithRunner()
+      // The agent would take any interjection: only the runner can refuse it.
+      ;(agentCore as any).offerSteer = vi.fn(() => ({ accepted: true as const, settled: Promise.resolve(true) }))
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ message: { text: 'stopped work', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+      await underlying._commandHandlers.get('stop')!(createMockContext({ message: { text: '/stop', message_id: 2 } }))
+      // Sent while the stopped run still streams.
+      await handler(createMockContext({ message: { text: 'after stop', message_id: 3 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect((agentCore as any).offerSteer).not.toHaveBeenCalled()
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(agentCore.sendMessage).mock.calls[1]![1]).toBe('after stop')
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      expect(bot.getQueueDepth()).toBe(0)
+      delete (agentCore as any).offerSteer
+    })
+
+    it('review R2, blocker 1: an interjection that rode in a provider-refused request is not run again from its reserved place', async () => {
+      const releases = blockingAgent()
+      const { bot, underlying } = botWithRunner()
+      // The agent reports the steer as part of the refused request: `outcome`
+      // is authoritative (an older agent's bare `settled:false` would mean
+      // "not sent"); the runner settles it consumed so the placeholder drops.
+      let reportRefused!: () => void
+      const refused = new Promise<'refused'>((resolve) => { reportRefused = () => resolve('refused') })
+      ;(agentCore as any).offerSteer = vi.fn(() => ({ accepted: true as const, settled: refused.then(() => false), outcome: refused }))
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ message: { text: 'first work', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+      await handler(createMockContext({ message: { text: 'refused interjection', message_id: 2 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect((agentCore as any).offerSteer).toHaveBeenCalledTimes(1)
+      reportRefused()
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      // The reserved place is dropped: no second turn carries the interjection.
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+      expect(bot.getQueueDepth()).toBe(0)
+      delete (agentCore as any).offerSteer
+    })
+
+    it('review R2, blocker 1 x /stop: after a refused interjection, /stop re-sends nothing and a later message runs once as its own turn', async () => {
+      const releases = blockingAgent()
+      const { bot, underlying } = botWithRunner()
+      let reportRefused!: () => void
+      const refused = new Promise<'refused'>((resolve) => { reportRefused = () => resolve('refused') })
+      ;(agentCore as any).offerSteer = vi.fn(() => ({ accepted: true as const, settled: refused.then(() => false), outcome: refused }))
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ message: { text: 'first work', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      await handler(createMockContext({ message: { text: 'refused interjection', message_id: 2 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      expect((agentCore as any).offerSteer).toHaveBeenCalledTimes(1)
+      reportRefused()
+      await flushAsyncWork()
+      // /stop while the refused run still streams.
+      await underlying._commandHandlers.get('stop')!(createMockContext({ message: { text: '/stop', message_id: 3 } }))
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(agentCore.sendMessage).toHaveBeenCalledTimes(1)
+      await handler(createMockContext({ message: { text: 'after stop', message_id: 4 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      await flushAsyncWork()
+      expect(vi.mocked(agentCore.sendMessage).mock.calls.map(c => c[1])).toEqual(['first work', 'after stop'])
+      expect(bot.getQueueDepth()).toBe(0)
+      delete (agentCore as any).offerSteer
+    })
+
+    it('a Telegram interjection is offered to the Telegram strand only, never to the running web strand', async () => {
+      const releases = blockingAgent()
+      const { runner, underlying } = botWithRunner()
+      const offerSpy = vi.spyOn(runner, 'offerSteerToLiveTurn')
+      // The agent takes steers, so a rejection can only come from the runner.
+      const agentOfferSteer = vi.fn(() => ({ accepted: true as const, settled: Promise.resolve(true) }))
+      ;(agentCore as any).offerSteer = agentOfferSteer
+
+      startWebTurn(runner)
+      const handler = underlying._handlers.get('message:text')!
+      await handler(createMockContext({ message: { text: 'telegram work', message_id: 1 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+      const telegramStrand = String((vi.mocked(agentCore.sendMessage).mock.calls[1] as unknown[])[5])
+
+      await handler(createMockContext({ message: { text: 'nimm Variante B', message_id: 2 } }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushAsyncWork()
+
+      expect(offerSpy).toHaveBeenCalled()
+      for (const call of offerSpy.mock.calls) {
+        expect(call[0]).toMatchObject({ sessionId: telegramStrand })
+      }
+      // The interjection never reached the web strand's turn.
+      const steeredWeb = offerSpy.mock.results.some((r, i) =>
+        (offerSpy.mock.calls[i]![0] as any).sessionId === WEB_STRAND && (r.value as any)?.accepted)
+      expect(steeredWeb).toBe(false)
+      // ...and it did reach the Telegram strand's own running turn: the web
+      // turn started first must not make the runner answer `no_run`.
+      expect(offerSpy.mock.results.some(r => (r.value as any)?.accepted === true)).toBe(true)
+      expect(agentOfferSteer).toHaveBeenCalled()
+      for (const call of agentOfferSteer.mock.calls as unknown[][]) {
+        expect(call[0]).toBe('main')
+        expect(call[1]).toBe(telegramStrand)
+      }
+
+      for (const release of releases.values()) release()
+      await flushAsyncWork()
+      await flushAsyncWork()
+    })
+  })
+
   describe('message handling', () => {
     it('routes messages to agent core with user context after batching', async () => {
       async function* mockStream(): AsyncGenerator<ResponseChunk> {
@@ -1164,7 +1598,8 @@ describe('TelegramBot', () => {
         'Hello agent',
         'telegram',
         undefined,
-        'main'
+        'main',
+        TELEGRAM_STRAND,
       )
       const botApi = (bot.getBot() as any).api
       expect(botApi.sendMessage).toHaveBeenCalledWith(67890, 'Hello human!', { parse_mode: 'HTML' })
@@ -1273,7 +1708,8 @@ describe('TelegramBot', () => {
         'Hello DM',
         'telegram',
         undefined,
-        'main'
+        'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1296,7 +1732,8 @@ describe('TelegramBot', () => {
         'Hello group',
         'telegram-group',
         undefined,
-        'main'
+        'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1319,7 +1756,8 @@ describe('TelegramBot', () => {
         'Hello supergroup',
         'telegram-group',
         undefined,
-        'main'
+        'main',
+        TELEGRAM_STRAND,
       )
     })
   })
@@ -1384,6 +1822,7 @@ describe('TelegramBot', () => {
         'telegram',
         undefined,
         'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1410,6 +1849,7 @@ describe('TelegramBot', () => {
         'telegram',
         undefined,
         'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1429,6 +1869,7 @@ describe('TelegramBot', () => {
         'telegram',
         undefined,
         'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1478,6 +1919,7 @@ describe('TelegramBot', () => {
         'telegram',
         undefined,
         'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1504,6 +1946,7 @@ describe('TelegramBot', () => {
         'telegram',
         undefined,
         'main',
+        TELEGRAM_STRAND,
       )
     })
 
@@ -1761,6 +2204,10 @@ describe('email approval channel', () => {
       decidedBy: null,
       decidedAt: null,
       sentAt: null,
+      revision: 0,
+      sendOutcome: null,
+      outgoingMessageId: null,
+      sendAttemptId: null,
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
       ...overrides,
@@ -1808,6 +2255,24 @@ describe('email approval channel', () => {
     expect(text).toContain('2.0 KB')
     const buttons = opts.reply_markup.inline_keyboard[0]
     expect(buttons.map((b: any) => b.callback_data)).toEqual(['mail:a:entry-1', 'mail:r:entry-1'])
+  })
+
+  it('lists attachment checksums and links to the web edit view', async () => {
+    const previous = process.env.PUBLIC_BASE_URL
+    process.env.PUBLIC_BASE_URL = 'https://ot.example.org'
+    try {
+      const bot = new TelegramBot({ agentCore, db: makeDb(), config })
+      const api = (bot.getBot() as any).api
+      await bot.createEmailApprovalNotifier().approvalRequested!(makeEntry({
+        attachments: [{ filename: 'a<b>.pdf', size: 2048, sha256: 'ab12'.repeat(16), frozenPath: 'x/0' }],
+      }))
+      const [, text] = api.sendMessage.mock.calls[0]
+      expect(text).toContain('a&lt;b&gt;.pdf (2.0 KB, SHA-256 ab12ab12ab12\u2026)')
+      expect(text).toContain('<a href="https://ot.example.org/email?entry=entry-1">')
+    } finally {
+      if (previous === undefined) delete process.env.PUBLIC_BASE_URL
+      else process.env.PUBLIC_BASE_URL = previous
+    }
   })
 
   it('does not send anything when no approved Telegram chat exists', async () => {
@@ -1949,6 +2414,7 @@ describe('turn retry channel', () => {
     const core = createMockAgentCore()
     vi.mocked(core.getSessionManager).mockReturnValue({
       getOrCreateSession: () => ({ id: SESSION_ID }),
+      resolveSession: () => ({ id: SESSION_ID }),
     } as any)
     return core
   }
@@ -2286,7 +2752,10 @@ describe('S1-C interaction cards (bot wiring)', () => {
   beforeEach(async () => {
     db = seedDb()
     agentCore = createMockAgentCore()
-    vi.mocked(agentCore.getSessionManager).mockReturnValue({ getOrCreateSession: () => ({ id: SESSION_ID }) } as any)
+    vi.mocked(agentCore.getSessionManager).mockReturnValue({
+      getOrCreateSession: () => ({ id: SESSION_ID }),
+      resolveSession: () => ({ id: SESSION_ID }),
+    } as any)
     vi.clearAllMocks()
     vi.useFakeTimers()
     vi.mocked(loadConfig).mockImplementation((filename: string) => {

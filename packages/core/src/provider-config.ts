@@ -1,8 +1,13 @@
 import fs from 'node:fs'
+import { withSafetyFilterSignal } from './safety-filter-signal.js'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type { Api, Model, ModelAuth, OAuthAuth, OAuthCredential, Transport } from '@earendil-works/pi-ai'
+import { isRetryableAssistantError } from '@earendil-works/pi-ai'
 import { streamSimple } from './pi-models.js'
+import { loadRetryPolicy } from './turn-retry.js'
+import type { RetryPolicy } from './turn-retry.js'
+import { isLocalUrl } from './local-endpoint.js'
 import { guardStream } from './request-overflow-guard.js'
 import { OLLAMA_CHAT_API } from './ollama-native/chat-stream.js'
 import { streamNativeOllama } from './ollama-native/native-request.js'
@@ -25,7 +30,10 @@ import {
   requireKimiCodingRegionOfCredential,
 } from './kimi-coding-oauth.js'
 import { getConfigDir, ensureConfigTemplates, loadConfig } from './config.js'
-import { buildLiveModel, enforceThinkingOnly, getLiveModelInfo } from './kimi-live-models.js'
+import { fsyncDirectory } from './fs-durable.js'
+import { enforceThinkingOnly, getLiveModelInfo } from './kimi-live-models.js'
+import { getLiveModelAdapter } from './live-model-adapters.js'
+import type { LiveModelAdapterId } from './live-model-adapters.js'
 // Type-only: `data-policy.ts` reads providers.json through this module, so a
 // value import would be a runtime cycle.
 import type { DataPolicyInput } from './data-policy.js'
@@ -165,8 +173,10 @@ export interface ProviderTypePreset {
    * resolves ids without a catalog entry from the live metadata. Unlike
    * `dynamicCatalog` the catalog stays authoritative for the models it knows;
    * nothing is copied into `provider.models` (which stays the user override).
+   * The value names the adapter in live-model-adapters.ts (`kimi-coding`,
+   * `anthropic`, `openai-codex`, `openai`).
    */
-  liveModels?: 'kimi-coding'
+  liveModels?: LiveModelAdapterId
   /**
    * Closed list of official endpoints for a preset with a fixed URL
    * (`urlEditable: false`) that is served from more than one region, e.g.
@@ -222,6 +232,7 @@ export const PROVIDER_TYPE_PRESETS: Record<ProviderType, ProviderTypePreset> = {
     urlEditable: false,
     piAiProvider: 'openai',
     authMethod: 'api-key',
+    liveModels: 'openai',
   },
   anthropic: {
     type: 'anthropic',
@@ -483,6 +494,7 @@ export const PROVIDER_TYPE_PRESETS: Record<ProviderType, ProviderTypePreset> = {
     piAiProvider: 'openai-codex',
     authMethod: 'oauth',
     oauthProviderId: 'openai-codex',
+    liveModels: 'openai-codex',
   },
   'github-copilot': {
     type: 'github-copilot',
@@ -507,6 +519,7 @@ export const PROVIDER_TYPE_PRESETS: Record<ProviderType, ProviderTypePreset> = {
     piAiProvider: 'anthropic',
     authMethod: 'oauth',
     oauthProviderId: 'anthropic',
+    liveModels: 'anthropic',
   },
   // Kimi Code subscription signed in with OAuth (device code) instead of a
   // plan API key. A separate type, like anthropic / anthropic-oauth, because
@@ -799,6 +812,254 @@ export function applyRequestTimeout<T extends object | undefined>(
 }
 
 /**
+ * Hard upper bound of transport-level retries per LLM request (background
+ * tasks, sub-agents, one-shot helper agents), also the cap of
+ * `settings.retry.taskTransportRetries`. pi-ai's `retryProviderRequest`
+ * backs off 0.5 s / 1 s / 2 s / 4 s (jitter -25 %): 2 retries sleep
+ * 1.1-1.5 s in total, 4 retries 5.6-7.5 s.
+ */
+export const MAX_TRANSPORT_RETRIES = 4
+
+/**
+ * Default transport retries of a task request against a LOCAL endpoint
+ * (see {@link isLocalTransportTarget}): 4, because the backoff of 4 retries
+ * (5.6-7.5 s) bridges a 4-5 s oMLX model unload/reload (HTTP 507 "memory
+ * ceiling"), 3 retries (2.6-3.5 s) do not. A local runner has no rate limit
+ * to respect and no per-request bill.
+ */
+export const DEFAULT_TASK_TRANSPORT_RETRIES_LOCAL = 4
+
+/**
+ * Default transport retries of a task request against a CLOUD endpoint: 2.
+ * Cloud 5xx/429 blips are short; more retries mostly add load to a provider
+ * that is already struggling and repeat billing 429s (see
+ * {@link applyTransportRetries}).
+ */
+export const DEFAULT_TASK_TRANSPORT_RETRIES_CLOUD = 2
+
+/**
+ * Upper bound of transport-level retries per LLM request when the caller
+ * already retries the whole turn (interactive chat via turn-runner, policy
+ * `settings.retry`). Kept at one so the two layers multiply to at most
+ * `(retry.maxRetries + 1) * 2` HTTP attempts per LLM request (8 with the
+ * defaults) instead of `(3 + 1) * (3 + 1) = 16`.
+ */
+export const MAX_TRANSPORT_RETRIES_WITH_TURN_RETRY = 1
+
+/**
+ * Longest server-requested retry delay (`Retry-After` / `retry-after-ms`) the
+ * transport waits for; a longer one fails the request at once (pi-ai default:
+ * 60 s). 20 s keeps a chat turn responsive and leaves longer waits (typically
+ * hard rate limits) to the turn-level retry or the user.
+ */
+export const TRANSPORT_MAX_RETRY_DELAY_MS = 20_000
+
+/**
+ * Whether one LLM request goes to a local endpoint, judged by the URL the
+ * request ACTUALLY targets (`model.baseUrl`, i.e. after `buildModel` resolved
+ * presets/OAuth): loopback, RFC 1918, `*.local` or `host.docker.internal`
+ * (shared rule {@link isLocalUrl}, also used by the lean-worker privacy gate).
+ * The provider type is deliberately NOT used: an Ollama-typed provider can
+ * point at a hosted endpoint, and the oMLX / llama.cpp / LM Studio runners
+ * that produce the 507 reload errors are configured as OpenAI-compatible
+ * providers. Unknown or unparsable URL => cloud (the smaller budget).
+ * Exported for tests.
+ */
+export function isLocalTransportTarget(model: { baseUrl?: unknown } | null | undefined): boolean {
+  const baseUrl = model?.baseUrl
+  return typeof baseUrl === 'string' && isLocalUrl(baseUrl)
+}
+
+/**
+ * Transport retries (pi-ai `maxRetries`) for one LLM request, derived from
+ * the `settings.retry` policy:
+ * - `enabled: false` => 0 (no retry on any layer);
+ * - chat (`turnRetry`, a turn-level retry loop sits above):
+ *   `min(maxRetries, MAX_TRANSPORT_RETRIES_WITH_TURN_RETRY)`, i.e. at most 1;
+ * - task / sub-agent: `taskTransportRetries` when set (capped at
+ *   {@link MAX_TRANSPORT_RETRIES}), otherwise
+ *   {@link DEFAULT_TASK_TRANSPORT_RETRIES_LOCAL} for a local endpoint and
+ *   {@link DEFAULT_TASK_TRANSPORT_RETRIES_CLOUD} for a cloud endpoint.
+ *   `maxRetries` (the turn-level count) does not apply to tasks.
+ *
+ * What pi-ai does with it (`retryProviderRequest`): it repeats ONLY the
+ * initial HTTP call up to the response headers, i.e. before the first
+ * streamed event, for 408/409/429/5xx (incl. 507) and status-less connection
+ * errors; other 4xx are thrown at once, and an aborted `signal` ends the loop
+ * immediately (also during the backoff sleep). Tool calls are executed by the
+ * agent loop after a stream has finished, so a transport retry can never
+ * repeat a tool.
+ *
+ * Timeouts: a request that ran into the SDK request timeout is NOT repeated
+ * ({@link applyTransportRetryGuards}, review M2) for the OpenAI/Anthropic SDK
+ * adapters; the Google adapters accept no custom fetch and still retry it.
+ *
+ * Billing 429 (`insufficient_quota` & co.) is likewise not repeated for those
+ * adapters ({@link applyTransportRetryGuards}, review M1); the Google
+ * adapters still retry it.
+ * Exported for tests.
+ */
+export function resolveTransportMaxRetries(
+  policy: Pick<RetryPolicy, 'enabled' | 'maxRetries' | 'taskTransportRetries'>,
+  opts: { turnRetry?: boolean; local?: boolean } = {},
+): number {
+  if (!policy.enabled) return 0
+  if (opts.turnRetry) {
+    const requested = Number.isFinite(policy.maxRetries) && policy.maxRetries > 0 ? Math.floor(policy.maxRetries) : 0
+    return Math.min(requested, MAX_TRANSPORT_RETRIES_WITH_TURN_RETRY)
+  }
+  const configured = policy.taskTransportRetries
+  if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0) {
+    return Math.min(Math.floor(configured), MAX_TRANSPORT_RETRIES)
+  }
+  return opts.local ? DEFAULT_TASK_TRANSPORT_RETRIES_LOCAL : DEFAULT_TASK_TRANSPORT_RETRIES_CLOUD
+}
+
+/**
+ * APIs whose pi-ai implementation retries through `retryProviderRequest`
+ * (OpenAI/Anthropic SDK policy: 408/409/429/5xx + connection errors, other
+ * 4xx never, abort-aware backoff). Deliberately NOT listed:
+ * - `openai-codex-responses`: its own loop also retries a non-retryable 4xx
+ *   (the thrown error lands in the generic "network error" branch), so
+ *   enabling it would repeat 400/401 requests;
+ * - the native Ollama `/api/chat` module (OLLAMA_CHAT_API): Offtangent's own
+ *   stream without a transport retry; the turn-level retry covers chat.
+ */
+export const TRANSPORT_RETRY_APIS: ReadonlySet<string> = new Set([
+  'openai-completions',
+  'openai-responses',
+  'azure-openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+  'google-vertex',
+])
+
+/**
+ * Pure helper: merge `maxRetries` and `maxRetryDelayMs`
+ * ({@link TRANSPORT_MAX_RETRY_DELAY_MS}) into a `streamSimple` options
+ * object. The caller's own values always win (e.g. a probe that must not
+ * retry). Exported for tests.
+ */
+export function applyTransportRetries<T extends object | undefined>(
+  maxRetries: number,
+  opts: T,
+): T {
+  const caller = (opts ?? {}) as { maxRetries?: number; maxRetryDelayMs?: number }
+  if (caller.maxRetries !== undefined && caller.maxRetryDelayMs !== undefined) return opts
+  return {
+    ...(opts ?? {}),
+    ...(caller.maxRetries === undefined ? { maxRetries } : {}),
+    ...(caller.maxRetryDelayMs === undefined ? { maxRetryDelayMs: TRANSPORT_MAX_RETRY_DELAY_MS } : {}),
+  } as T
+}
+
+/**
+ * APIs whose pi-ai adapter hands `options.fetch` to an OpenAI / Anthropic SDK
+ * client, so {@link applyTransportRetryGuards} can observe the attempts.
+ * The Google adapters accept no custom fetch.
+ */
+const RETRY_GUARD_APIS: ReadonlySet<string> = new Set([
+  'openai-completions',
+  'openai-responses',
+  'azure-openai-responses',
+  'anthropic-messages',
+])
+
+/** Message of the attempt that is refused after a transport timeout. */
+export const TIMEOUT_NOT_RETRIED_MESSAGE = 'Request timed out before the response headers; transport retry skipped'
+
+/**
+ * Whether a 429 body names a quota / billing / plan limit rather than a
+ * transient throttle. Reuses pi-ai's own list (`insufficient_quota`,
+ * `quota exceeded`, `billing`, OpenCode/ChatGPT plan limits, Z.ai 1308, ...)
+ * through `isRetryableAssistantError`: with a leading "429" its retryable
+ * pattern always matches, so `false` means the non-retryable limit pattern
+ * matched. Exported for tests.
+ */
+export function isBillingLimit429Body(body: string): boolean {
+  return !isRetryableAssistantError({ stopReason: 'error', errorMessage: `429 ${body}` } as Parameters<typeof isRetryableAssistantError>[0])
+}
+
+/** undici's own header/body timeouts (Node fetch: 300 s without headers). */
+const UNDICI_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])
+
+/**
+ * True when a fetch rejection is undici's header or body timeout, either as
+ * the error itself or as its `cause` (Node wraps it in `TypeError: fetch
+ * failed`). The SDK classifies it as `APIConnectionTimeoutError` too, so it
+ * is treated like the SDK timer (review r2 F1).
+ */
+function isUndiciTimeout(err: unknown): boolean {
+  const e = err as { code?: unknown, cause?: { code?: unknown } } | null | undefined
+  const code = e?.cause?.code ?? e?.code
+  if (typeof code === 'string' && UNDICI_TIMEOUT_CODES.has(code)) return true
+  // A cause with an unrelated code must not hide a timeout code on the error.
+  return typeof e?.code === 'string' && UNDICI_TIMEOUT_CODES.has(e.code)
+}
+
+/**
+ * Two exclusions from pi-ai's transport retry that `retryProviderRequest`
+ * cannot express itself (it has no predicate hook; it decides on the status
+ * and the `x-should-retry` response header only). Both work through the
+ * `fetch` the pi-ai adapter hands to the OpenAI / Anthropic SDK, one closure
+ * per LLM request:
+ *
+ * 1. Timeout (review M2). The SDKs report their own request (header /
+ *    first-token) timeout as a status-less `APIConnectionTimeoutError`, which
+ *    pi-ai retries like a dropped connection. A long local prefill that ran
+ *    into the timeout would be sent again up to N times (local presets: 1 h
+ *    each) into the same busy runner queue; the turn runner made the same
+ *    call for the native Ollama path ("no auto-retry" of an exceeded
+ *    first-token budget). The SDK aborts the `signal` it passed to `fetch`
+ *    when its timeout fires: a fetch that rejects with that signal aborted
+ *    while the caller's own signal is NOT aborted timed out, and every later
+ *    attempt of the SAME request is refused locally, without a network
+ *    request, with an error the SDK again classifies as
+ *    `APIConnectionTimeoutError` (same error class and text as before for
+ *    the turn runner). pi-ai still sleeps its short, abortable backoff
+ *    between the refused attempts (at most 5.6-7.5 s, no server load).
+ *    undici's own header/body timeout (`UND_ERR_HEADERS_TIMEOUT` /
+ *    `UND_ERR_BODY_TIMEOUT`, Node fetch: 300 s without headers, reached
+ *    before the 1 h local preset timer) counts as a timeout as well.
+ *    Connection refusals and resets (a model reload) stay retryable.
+ * 2. Billing 429 (review M1). A 429 whose body names a quota/billing limit
+ *    ({@link isBillingLimit429Body}) gets `x-should-retry: false`, so pi-ai
+ *    throws it at once. Status, body and error text are unchanged.
+ *
+ * Returns `opts` unchanged when no transport retry is configured.
+ * Exported for tests.
+ */
+export function applyTransportRetryGuards<T extends object | undefined>(api: string | undefined, opts: T): T {
+  const o = (opts ?? {}) as { maxRetries?: number; fetch?: typeof fetch; signal?: AbortSignal }
+  if (!api || !RETRY_GUARD_APIS.has(api) || !o.maxRetries || o.maxRetries <= 0) return opts
+  const inner: typeof fetch = o.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
+  const callerSignal = o.signal
+  let timedOut = false
+  const guarded = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    if (timedOut) throw new Error(TIMEOUT_NOT_RETRIED_MESSAGE)
+    let res: Response
+    try {
+      res = await inner(input, init)
+    } catch (err) {
+      if ((init?.signal?.aborted && !callerSignal?.aborted) || isUndiciTimeout(err)) timedOut = true
+      throw err
+    }
+    if (res.status !== 429 || res.headers.has('x-should-retry')) return res
+    const body = await res.clone().text().catch(() => '')
+    if (!isBillingLimit429Body(body)) return res
+    // The original body is replaced below; release it instead of leaving the
+    // teed stream for the GC (review r2 F2).
+    void res.body?.cancel().catch(() => {})
+    const headers = new Headers(res.headers)
+    headers.set('x-should-retry', 'false')
+    headers.delete('content-length')
+    headers.delete('content-encoding')
+    return new Response(body, { status: res.status, statusText: res.statusText, headers })
+  }) as typeof fetch
+  return { ...(opts ?? {}), fetch: guarded } as T
+}
+
+/**
  * Build the `streamFn` callback that the agent loop hands to pi-agent-core.
  * Wraps `streamSimple` and forwards the provider's `textVerbosity`,
  * `transport` and request-timeout overrides when configured. Centralising
@@ -830,14 +1091,27 @@ export function buildStreamFn(
   return ((model, context, options) => {
     const withVerbosity = applyTextVerbosity(provider.textVerbosity, options)
     const withTransport = applyTransport(provider.transport, withVerbosity)
-    const merged = applyRequestTimeout(
+    const withTimeout = applyRequestTimeout(
       resolveRequestTimeoutMs(provider.providerType),
       withTransport,
-    ) as Parameters<typeof streamSimple>[2]
+    )
+    // Transport retry for transient provider errors (5xx incl. 507, 408/409/
+    // 429, dropped connections). Policy read per request so a settings edit
+    // applies without a restart; see resolveTransportMaxRetries for the bound.
+    const merged = (TRANSPORT_RETRY_APIS.has((model as { api?: string }).api ?? '')
+      ? applyTransportRetries(
+        resolveTransportMaxRetries((cache?.loadRetryPolicy ?? loadRetryPolicy)(), {
+          turnRetry: cache?.turnRetry,
+          local: isLocalTransportTarget(model as { baseUrl?: unknown }),
+        }),
+        withTimeout,
+      )
+      : withTimeout) as Parameters<typeof streamSimple>[2]
+    const timeoutGuarded = applyTransportRetryGuards((model as { api?: string }).api, merged)
 
     const { text, prefixChars } = splitSystemPromptAtCacheMarker(context.systemPrompt)
     const cleanContext = text === context.systemPrompt ? context : { ...context, systemPrompt: text }
-    const withCache = applyPromptCacheOptions(model, merged, {
+    const withCache = applyPromptCacheOptions(model, timeoutGuarded, {
       prefixChars,
       systemPromptLength: text.length,
       sessionId: cache?.getSessionId?.(),
@@ -856,7 +1130,8 @@ export function buildStreamFn(
         sessionId: cache?.getSessionId?.(),
       }) as ReturnType<typeof streamSimple>
     }
-    return guarded(model, cleanContext, withCache)
+    // Structured SSE safety-filter code -> rawStopReason (review R2, blocker 4).
+    return withSafetyFilterSignal(withCache, opts => guarded(model, cleanContext, opts), (model as { api?: string }).api)
   }) as typeof streamSimple
 }
 
@@ -877,6 +1152,19 @@ export interface StreamCacheOptions {
   getContextWindowChoice?: () => ContextWindowChoice
   /** Native Ollama facts loader injection for tests; production: cached `/api/show`. */
   loadOllamaFacts?: (model: { baseUrl?: string; id: string }) => Promise<OllamaModelFacts>
+  /**
+   * True when the owner retries the whole turn itself (turn-runner, chat):
+   * transport retries are then capped at
+   * {@link MAX_TRANSPORT_RETRIES_WITH_TURN_RETRY} so both layers do not
+   * multiply into an unreasonable number of requests.
+   */
+  turnRetry?: boolean
+  /**
+   * Source of the retry policy, read once per request. Owners that hold their
+   * own policy (a runtime created with `retryPolicy`, tests) pass it here;
+   * default: `settings.json` `retry` via `loadRetryPolicy()`.
+   */
+  loadRetryPolicy?: () => Pick<RetryPolicy, 'enabled' | 'maxRetries' | 'taskTransportRetries'>
 }
 
 /**
@@ -1058,7 +1346,7 @@ function findOverrideModel(providerType: ProviderType | undefined, modelId: stri
   return overrides?.find(m => m.id === modelId)
 }
 
-function findPiAiCatalogModel(providerType: ProviderType | undefined, modelId: string): Model<Api> | undefined {
+export function findPiAiCatalogModel(providerType: ProviderType | undefined, modelId: string): Model<Api> | undefined {
   if (!providerType) return undefined
   const preset = PROVIDER_TYPE_PRESETS[providerType]
   if (!preset?.piAiProvider) return undefined
@@ -1215,6 +1503,13 @@ export interface ProviderConfig {
    * deliberately unchecked stay in this list, so they are never re-added.
    */
   knownModels?: string[]
+  /**
+   * When the first live model list of this provider was recorded (ISO). Unset
+   * means the next live refresh is the baseline run: its ids become known but
+   * nothing is enabled (exception: openai-codex, decision E1). Cleared on a
+   * provider type switch.
+   */
+  liveModelsBaselineAt?: string
 }
 
 /**
@@ -1459,8 +1754,7 @@ export function loadProviders(): ProvidersFile {
   }
   if (migrated) {
     // Persist the migration so it only runs once
-    const outPath = path.join(configDir, 'providers.json')
-    fs.writeFileSync(outPath, JSON.stringify(data, null, 2) + '\n', 'utf-8')
+    writeProvidersFileAtomic(path.join(configDir, 'providers.json'), JSON.stringify(data, null, 2) + '\n')
   }
 
   return data
@@ -1474,8 +1768,44 @@ export function saveProviders(data: ProvidersFile): void {
   if (!fs.existsSync(configDir)) {
     fs.mkdirSync(configDir, { recursive: true })
   }
-  const filePath = path.join(configDir, 'providers.json')
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf-8')
+  writeProvidersFileAtomic(path.join(configDir, 'providers.json'), JSON.stringify(data, null, 2) + '\n')
+}
+
+/**
+ * Atomic replacement of providers.json (review P1-1): temp file in the same
+ * directory, write + fsync, then rename over the target. A failure at any
+ * step removes the temp file and leaves the old file byte for byte, so a
+ * crash or full disk never leaves a truncated providers.json. The mode of
+ * the existing file (0600 with credentials) is kept; a new file gets 0600.
+ */
+function writeProvidersFileAtomic(filePath: string, content: string): void {
+  let mode = 0o600
+  try {
+    mode = fs.statSync(filePath).mode & 0o777
+  } catch {
+    // no file yet: keep 0600
+  }
+  const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+  let fd: number | undefined
+  try {
+    fd = fs.openSync(tmp, 'wx', mode)
+    // openSync honours the umask; make the mode exact before any content lands.
+    fs.fchmodSync(fd, mode)
+    fs.writeFileSync(fd, content, 'utf-8')
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    fs.renameSync(tmp, filePath)
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* already closed */ }
+    }
+    try { fs.rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    throw err
+  }
+  // Follow-up review P1-N1: the rename is only durable once the directory
+  // entry is on disk.
+  fsyncDirectory(path.dirname(filePath))
 }
 
 function normalizeBaseUrlForCompare(url: string): string {
@@ -1868,6 +2198,9 @@ export function updateProvider(id: string, input: {
     existing.provider = preset.providerName
     existing.authMethod = preset.authMethod
     delete existing.extraFields
+    // The live list of the old type no longer applies: the next refresh of
+    // the new type records a fresh baseline.
+    delete existing.liveModelsBaselineAt
     if (!input.baseUrl) {
       existing.baseUrl = preset.baseUrl
     }
@@ -3067,15 +3400,93 @@ function pinKimiCodingAnthropicWire(model: Model<Api>): Model<Api> {
  * live-discovered model of the same plan inherits. K3 carries the flags the
  * Kimi coding endpoint needs (adaptive thinking, empty signatures).
  */
-const LIVE_MODEL_TEMPLATE: Record<NonNullable<ProviderTypePreset['liveModels']>, string> = {
-  'kimi-coding': 'k3',
+/**
+ * Wire fixes a catalog model gets on the catalog path (local override of the
+ * thinking map / compat flags, pinned context window), applied to the
+ * catalog sibling a live-only model inherits its contract from.
+ */
+function applyCatalogWireFixes(providerType: ProviderType, template: Model<Api>): Model<Api> {
+  let out = template
+  const wire = findOverrideModel(providerType, template.id)
+  if (wire?.thinkingLevelMap || wire?.compat) {
+    out = {
+      ...out,
+      ...(wire.thinkingLevelMap && { thinkingLevelMap: wire.thinkingLevelMap }),
+      ...(wire.compat && { compat: wire.compat as Model<Api>['compat'] }),
+    }
+  }
+  const pinned = CATALOG_CONTEXT_WINDOW_PINS[providerType]?.[template.id]
+  return pinned !== undefined ? { ...out, contextWindow: pinned } : out
+}
+
+/**
+ * Price of a live-only model as derived from its family template (E4), for
+ * the Add Model dialog. Undefined when no template exists or the price is 0.
+ */
+export function getLiveDerivedModelCost(provider: ProviderConfig, id: string): { input: number; output: number } | undefined {
+  const cost = liveDerivedModelConfig(provider, id)?.cost
+  if (!cost || (!cost.input && !cost.output)) return undefined
+  return { input: cost.input ?? 0, output: cost.output ?? 0 }
+}
+
+/**
+ * Generic-build metadata of a live-only model (API-key providers such as
+ * `openai`): derived from its family sibling in the local override table or
+ * the pi-ai catalog (decision E4: the sibling's price, never 0). Undefined
+ * without live data or without a family template; the generic defaults then
+ * apply, and the refresh never enables such an id (template duty, E2).
+ */
+function liveDerivedModelConfig(provider: ProviderConfig, id: string): ProviderModelConfig | undefined {
+  const adapter = getLiveModelAdapter(PROVIDER_TYPE_PRESETS[provider.providerType]?.liveModels)
+  if (!adapter) return undefined
+  const info = getLiveModelInfo(provider.id, id)
+  if (!info) return undefined
+  const templateId = adapter.templateId(info, getAvailableModels(provider.providerType).map(m => m.id))
+  if (!templateId) return undefined
+  const sibling = findOverrideModel(provider.providerType, templateId)
+  const catalog = findPiAiCatalogModel(provider.providerType, templateId)
+  const template: Model<Api> | undefined = catalog
+    ? applyCatalogWireFixes(provider.providerType, catalog)
+    : sibling
+      ? {
+          id: templateId,
+          name: sibling.name ?? templateId,
+          api: provider.type as Api,
+          provider: provider.provider,
+          baseUrl: provider.baseUrl,
+          reasoning: sibling.reasoning ?? false,
+          ...(sibling.thinkingLevelMap && { thinkingLevelMap: sibling.thinkingLevelMap }),
+          ...(sibling.compat && { compat: sibling.compat as Model<Api>['compat'] }),
+          input: ['text', 'image'],
+          cost: {
+            input: sibling.cost?.input ?? 0,
+            output: sibling.cost?.output ?? 0,
+            cacheRead: sibling.cost?.cacheRead ?? 0,
+            cacheWrite: sibling.cost?.cacheWrite ?? 0,
+          },
+          contextWindow: sibling.contextWindow ?? 128000,
+          maxTokens: sibling.maxTokens ?? 16384,
+        } as Model<Api>
+      : undefined
+  if (!template) return undefined
+  const built = adapter.toModel(info, template) as Model<Api> & { thinkingLevelMap?: Record<string, string | null> }
+  return {
+    id,
+    name: built.name,
+    contextWindow: built.contextWindow,
+    maxTokens: built.maxTokens,
+    reasoning: built.reasoning,
+    ...(built.thinkingLevelMap && { thinkingLevelMap: built.thinkingLevelMap }),
+    ...(built.compat && { compat: built.compat as NonNullable<Model<Api>['compat']> }),
+    cost: { input: built.cost.input, output: built.cost.output, cacheRead: built.cost.cacheRead, cacheWrite: built.cost.cacheWrite },
+  }
 }
 
 export function buildModel(provider: ProviderConfig, modelId?: string): Model<Api> {
   const model = buildModelFromSources(provider, modelId)
   // Thinking-only Kimi Code models (K3.1 Pro) answer HTTP 400 to "thinking
   // disabled"; whatever source the metadata came from, `off` must stay null.
-  return PROVIDER_TYPE_PRESETS[provider.providerType]?.liveModels ? enforceThinkingOnly(model) : model
+  return PROVIDER_TYPE_PRESETS[provider.providerType]?.liveModels === 'kimi-coding' ? enforceThinkingOnly(model) : model
 }
 
 function buildModelFromSources(provider: ProviderConfig, modelId?: string): Model<Api> {
@@ -3120,14 +3531,19 @@ function buildModelFromSources(provider: ProviderConfig, modelId?: string): Mode
       // - id NOT in the catalog: a provider.models entry wins (generic path
       //   below), so a hand-made entry also wins over the live data;
       // - otherwise the live data.
-      if (!piModel && preset.liveModels && !provider.models?.some(m => m.id === id)) {
+      // A local override entry (hand-made catalog line) also beats live data.
+      const adapter = getLiveModelAdapter(preset.liveModels)
+      if (!piModel && adapter && !provider.models?.some(m => m.id === id) && !findOverrideModel(provider.providerType, id)) {
         const info = getLiveModelInfo(provider.id, id)
-        const template = models.find(m => m.id === LIVE_MODEL_TEMPLATE[preset.liveModels!]) ?? models[0]
-        // pi-ai >= 1.5 ships the catalog template on the OpenAI Completions
-        // wire; a live model inherits the same pinned Anthropic Messages wire
-        // (api + K3 compat) its catalog siblings get above.
-        if (info && template) {
-          piModel = buildLiveModel(info, preset.piAiProvider === 'kimi-coding' ? pinKimiCodingAnthropicWire(template) : template)
+        const templateId = info ? adapter.templateId(info, models.map(m => m.id)) : undefined
+        let template = templateId ? models.find(m => m.id === templateId) : undefined
+        if (template) {
+          // pi-ai >= 1.5 ships the Kimi catalog template on the OpenAI
+          // Completions wire; a live model inherits the same pinned Anthropic
+          // Messages wire (api + K3 compat) its catalog siblings get above.
+          if (preset.piAiProvider === 'kimi-coding') template = pinKimiCodingAnthropicWire(template)
+          else template = applyCatalogWireFixes(provider.providerType, template)
+          piModel = adapter.toModel(info!, template)
         }
       }
 
@@ -3211,6 +3627,7 @@ function buildModelFromSources(provider: ProviderConfig, modelId?: string): Mode
   // PROVIDER_TYPE_MODEL_OVERRIDES catalog → configured price table → zero.
   const modelConfig = provider.models?.find(m => m.id === id)
     ?? findOverrideModel(provider.providerType, id)
+    ?? liveDerivedModelConfig(provider, id)
   const priceFallback = getConfiguredPriceTable()[id] ?? { input: 0, output: 0 }
 
   // For Anthropic providers, set the user-agent header to advertise as Claude Code CLI

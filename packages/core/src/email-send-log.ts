@@ -24,11 +24,48 @@ export const EMAIL_SEND_LOG_STATUSES: EmailSendLogStatus[] = [
   'failed',
 ]
 
+/**
+ * What is known about delivery beyond `status` (H4). `unknown`: the process
+ * died or SMTP broke off after the handover, so the mail may already be out
+ * and a retry needs explicit confirmation. `found_in_sent`: such a mail was
+ * later found in the Sent folder by its Message-ID and settled as sent without
+ * a second send. NULL: the status says it all (old rows, normal sends).
+ */
+export type EmailSendOutcome = 'unknown' | 'found_in_sent'
+
 export interface EmailSendLogAttachment {
   filename: string
+  /** Live workspace file. Only on entries that were never frozen (direct sends, legacy holds). */
   path?: string
   size: number
   contentType?: string
+  /** SHA-256 (hex) of the frozen copy; the send refuses a copy that no longer matches. */
+  sha256?: string
+  /** `<batch>/<index>` below the approval attachment dir. */
+  frozenPath?: string
+  /** Workspace path the copy was taken from, for display only. */
+  sourcePath?: string
+}
+
+/** The editable part of a held mail, as stored per revision in the edit audit. */
+export interface EmailSendLogContent {
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  bodyText: string
+  bodyHtml: string | null
+  attachments: EmailSendLogAttachment[]
+}
+
+export interface EmailSendLogEdit {
+  id: string
+  logId: string
+  revision: number
+  editedBy: string
+  editedAt: string
+  before: EmailSendLogContent
+  after: EmailSendLogContent
 }
 
 export interface EmailSendLogEntry {
@@ -52,6 +89,23 @@ export interface EmailSendLogEntry {
   decidedBy: string | null
   decidedAt: string | null
   sentAt: string | null
+  /** Number of human edits while the mail was held; 0 = as the agent wrote it. */
+  revision: number
+  /** See {@link EmailSendOutcome}. */
+  sendOutcome: EmailSendOutcome | null
+  /**
+   * Message-ID chosen and stored BEFORE the SMTP handover, so an interrupted
+   * send can be looked up in the Sent folder. `messageId` stays the id the
+   * server confirmed.
+   */
+  outgoingMessageId: string | null
+  /**
+   * Opaque reference of the send attempt that owns the row (H4); null before
+   * the first attempt of this build. A confirmed resend of an "unknown" entry
+   * must name exactly this value (`expectedAttemptId`), so a confirmation the
+   * user gave for one attempt never covers a newer one.
+   */
+  sendAttemptId: string | null
   createdAt: string
   updatedAt: string
 }
@@ -74,6 +128,9 @@ export interface CreateEmailSendLogInput {
   messageId?: string | null
   sessionId?: string | null
   sentAt?: string | null
+  outgoingMessageId?: string | null
+  /** Owner token of the send attempt that writes this row (H4, internal). */
+  sendAttemptId?: string | null
 }
 
 export interface UpdateEmailSendLogInput {
@@ -84,6 +141,19 @@ export interface UpdateEmailSendLogInput {
   decidedBy?: string | null
   decidedAt?: string | null
   sentAt?: string | null
+  sendOutcome?: EmailSendOutcome | null
+  outgoingMessageId?: string | null
+}
+
+/**
+ * Conditions for `updateEmailSendLogEntry` (H4): an attempt only writes its own
+ * result. `attemptId` matches the owner token stored when the attempt started;
+ * `fromStatus` additionally limits the update to rows still in one of these
+ * states. A non-matching row is left alone and returned as it is.
+ */
+export interface UpdateEmailSendLogConditions {
+  attemptId?: string
+  fromStatus?: EmailSendLogStatus[]
 }
 
 export interface ListEmailSendLogOptions {
@@ -120,6 +190,10 @@ interface EmailSendLogRow {
   sent_at: string | null
   created_at: string
   updated_at: string
+  revision?: number | null
+  send_outcome?: string | null
+  outgoing_message_id?: string | null
+  send_attempt_id?: string | null
 }
 
 /**
@@ -146,6 +220,10 @@ export const EMAIL_SEND_UNKNOWN_OUTCOME_MESSAGE =
  * duplicate send. It is therefore marked `failed` with a reason that says the
  * outcome is UNKNOWN — never "not sent".
  */
+/** Abort text of the database guard against resending an unknown-outcome mail without confirmation. */
+export const EMAIL_UNKNOWN_OUTCOME_GUARD_MESSAGE =
+  'email_send_log: the earlier delivery of this email is unknown; resend it only after confirming in the current version'
+
 export function failStaleSendingEntries(
   db: Database,
   options: { staleMs?: number; now?: () => number } = {},
@@ -159,9 +237,10 @@ export function failStaleSendingEntries(
          SET status = 'failed',
              reason = ?,
              error_message = COALESCE(error_message, ?),
+             send_outcome = 'unknown',
              updated_at = datetime('now')
        WHERE status = 'sending'
-         AND COALESCE(updated_at, created_at) <= ?
+         AND datetime(COALESCE(updated_at, created_at)) <= datetime(?)
     `)
     .run(EMAIL_SENDING_UNKNOWN_REASON, EMAIL_SENDING_UNKNOWN_REASON, cutoff)
   const changed = Number(result.changes ?? 0)
@@ -247,6 +326,50 @@ export function initEmailSendLogTable(db: Database): void {
     })()
   }
 
+  const columns = db.prepare('PRAGMA table_info(email_send_log)').all() as { name: string }[]
+  if (!columns.some(column => column.name === 'revision')) {
+    db.exec('ALTER TABLE email_send_log ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
+  }
+  // H4, additive: an older image ignores both columns (see PLAN rollback).
+  if (!columns.some(column => column.name === 'send_outcome')) {
+    db.exec('ALTER TABLE email_send_log ADD COLUMN send_outcome TEXT')
+  }
+  if (!columns.some(column => column.name === 'outgoing_message_id')) {
+    db.exec('ALTER TABLE email_send_log ADD COLUMN outgoing_message_id TEXT')
+  }
+  if (!columns.some(column => column.name === 'send_attempt_id')) {
+    db.exec('ALTER TABLE email_send_log ADD COLUMN send_attempt_id TEXT')
+  }
+  // H4 rollback guard, enforced by the database itself: a mail whose earlier
+  // delivery is unknown may only go back to `approved` together with a NEW
+  // attempt token. This image only does that after the human confirmed; an
+  // older image knows nothing about the token, so its one-click retry of such
+  // an entry aborts here instead of silently sending a duplicate.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS email_send_log_unknown_outcome_guard
+    BEFORE UPDATE OF status ON email_send_log
+    WHEN OLD.send_outcome = 'unknown'
+     AND OLD.status NOT IN ('approved', 'sending')
+     AND NEW.status IN ('approved', 'sending')
+     AND NEW.send_attempt_id IS OLD.send_attempt_id
+    BEGIN
+      SELECT RAISE(ABORT, '${EMAIL_UNKNOWN_OUTCOME_GUARD_MESSAGE}');
+    END;
+  `)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS email_send_log_edits (
+      id TEXT PRIMARY KEY,
+      log_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      edited_by TEXT NOT NULL,
+      edited_at TEXT NOT NULL,
+      before_json TEXT NOT NULL,
+      after_json TEXT NOT NULL,
+      UNIQUE(log_id, revision)
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_send_log_edits_log ON email_send_log_edits(log_id);
+  `)
+
   // Startup recovery (review M4): whatever was `sending` when the process died
   // has no owner any more.
   failStaleSendingEntries(db)
@@ -284,6 +407,10 @@ function rowToEntry(row: EmailSendLogRow): EmailSendLogEntry {
     decidedBy: row.decided_by,
     decidedAt: row.decided_at,
     sentAt: row.sent_at,
+    revision: Number(row.revision ?? 0),
+    sendOutcome: row.send_outcome === 'unknown' || row.send_outcome === 'found_in_sent' ? row.send_outcome : null,
+    outgoingMessageId: row.outgoing_message_id ?? null,
+    sendAttemptId: row.send_attempt_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -299,8 +426,8 @@ export function createEmailSendLogEntry(db: Database, input: CreateEmailSendLogI
       recipients_to, recipients_cc, recipients_bcc,
       subject, body_text, body_html, attachments,
       in_reply_to, references_header, reason, error_message,
-      message_id, session_id, sent_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      message_id, session_id, sent_at, created_at, updated_at, outgoing_message_id, send_attempt_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.accountId,
@@ -322,9 +449,21 @@ export function createEmailSendLogEntry(db: Database, input: CreateEmailSendLogI
     input.sentAt ?? (input.status === 'sent' ? now : null),
     now,
     now,
+    input.outgoingMessageId ?? null,
+    input.sendAttemptId ?? null,
   )
 
   return getEmailSendLogEntry(db, id)!
+}
+
+/**
+ * The entry plus the token of the attempt that owns it, read from ONE row
+ * (H4): a check that is later bound to that token must never pair the state
+ * of one attempt with the token of another.
+ */
+export function getEmailSendLogSnapshot(db: Database, id: string): { entry: EmailSendLogEntry; attemptId: string | null } | null {
+  const row = db.prepare('SELECT * FROM email_send_log WHERE id = ?').get(id) as EmailSendLogRow | undefined
+  return row ? { entry: rowToEntry(row), attemptId: row.send_attempt_id ?? null } : null
 }
 
 export function getEmailSendLogEntry(db: Database, id: string): EmailSendLogEntry | null {
@@ -332,10 +471,16 @@ export function getEmailSendLogEntry(db: Database, id: string): EmailSendLogEntr
   return row ? rowToEntry(row) : null
 }
 
+/**
+ * Updates a row and returns it. With `conditions` (attempt token / allowed
+ * statuses) the write only lands for the owning attempt; if it matched nothing,
+ * the result is `null` instead of the unchanged row.
+ */
 export function updateEmailSendLogEntry(
   db: Database,
   id: string,
   input: UpdateEmailSendLogInput,
+  conditions: UpdateEmailSendLogConditions = {},
 ): EmailSendLogEntry | null {
   const columns: Record<keyof UpdateEmailSendLogInput, string> = {
     status: 'status',
@@ -345,6 +490,8 @@ export function updateEmailSendLogEntry(
     decidedBy: 'decided_by',
     decidedAt: 'decided_at',
     sentAt: 'sent_at',
+    sendOutcome: 'send_outcome',
+    outgoingMessageId: 'outgoing_message_id',
   }
 
   const assignments: string[] = []
@@ -361,7 +508,21 @@ export function updateEmailSendLogEntry(
   assignments.push('updated_at = ?')
   params.push(new Date().toISOString(), id)
 
-  db.prepare(`UPDATE email_send_log SET ${assignments.join(', ')} WHERE id = ?`).run(...params)
+  let where = 'id = ?'
+  if (conditions.attemptId !== undefined) {
+    where += ' AND send_attempt_id = ?'
+    params.push(conditions.attemptId)
+  }
+  if (conditions.fromStatus && conditions.fromStatus.length > 0) {
+    where += ` AND status IN (${conditions.fromStatus.map(() => '?').join(', ')})`
+    params.push(...conditions.fromStatus)
+  }
+
+  const result = db.prepare(`UPDATE email_send_log SET ${assignments.join(', ')} WHERE ${where}`).run(...params)
+  // A conditional write that matched nothing belongs to a superseded attempt
+  // (H4): the caller must not report the unchanged row as its own result.
+  const conditional = conditions.attemptId !== undefined || (conditions.fromStatus?.length ?? 0) > 0
+  if (conditional && result.changes === 0) return null
   return getEmailSendLogEntry(db, id)
 }
 
@@ -423,4 +584,89 @@ export function countEmailSendLog(db: Database, options: ListEmailSendLogOptions
   const { where, params } = buildFilters(options)
   const row = db.prepare(`SELECT COUNT(*) AS count FROM email_send_log${where}`).get(...params) as { count: number }
   return row.count
+}
+
+export function emailSendLogContent(entry: EmailSendLogEntry): EmailSendLogContent {
+  return {
+    to: [...entry.to],
+    cc: [...entry.cc],
+    bcc: [...entry.bcc],
+    subject: entry.subject,
+    bodyText: entry.bodyText,
+    bodyHtml: entry.bodyHtml,
+    attachments: entry.attachments.map(attachment => ({ ...attachment })),
+  }
+}
+
+/**
+ * Replaces the editable content of a PENDING entry at exactly `expectedRevision`
+ * and records the edit, in one transaction. Returns null when the entry is no
+ * longer pending or somebody else edited it first — the caller re-reads and
+ * reports which.
+ */
+export function applyEmailSendLogEdit(
+  db: Database,
+  id: string,
+  expectedRevision: number,
+  next: EmailSendLogContent & { reason: string | null },
+  editedBy: string,
+): EmailSendLogEntry | null {
+  return db.transaction(() => {
+    const current = getEmailSendLogEntry(db, id)
+    if (!current || current.status !== 'pending' || current.revision !== expectedRevision) return null
+    const now = new Date().toISOString()
+    const revision = expectedRevision + 1
+    const result = db.prepare(
+      `UPDATE email_send_log SET
+         recipients_to = ?, recipients_cc = ?, recipients_bcc = ?,
+         subject = ?, body_text = ?, body_html = ?, attachments = ?,
+         reason = ?, revision = ?, updated_at = ?
+       WHERE id = ? AND status = 'pending' AND revision = ?`,
+    ).run(
+      JSON.stringify(next.to),
+      JSON.stringify(next.cc),
+      JSON.stringify(next.bcc),
+      next.subject,
+      next.bodyText,
+      next.bodyHtml,
+      JSON.stringify(next.attachments),
+      next.reason,
+      revision,
+      now,
+      id,
+      expectedRevision,
+    )
+    if (result.changes === 0) return null
+    const { reason: _reason, ...after } = next
+    db.prepare(
+      `INSERT INTO email_send_log_edits (id, log_id, revision, edited_by, edited_at, before_json, after_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(randomUUID(), id, revision, editedBy, now, JSON.stringify(emailSendLogContent(current)), JSON.stringify(after))
+    return getEmailSendLogEntry(db, id)
+  })()
+}
+
+interface EmailSendLogEditRow {
+  id: string
+  log_id: string
+  revision: number
+  edited_by: string
+  edited_at: string
+  before_json: string
+  after_json: string
+}
+
+export function listEmailSendLogEdits(db: Database, logId: string): EmailSendLogEdit[] {
+  const rows = db.prepare(
+    'SELECT * FROM email_send_log_edits WHERE log_id = ? ORDER BY revision ASC',
+  ).all(logId) as EmailSendLogEditRow[]
+  return rows.map(row => ({
+    id: row.id,
+    logId: row.log_id,
+    revision: row.revision,
+    editedBy: row.edited_by,
+    editedAt: row.edited_at,
+    before: JSON.parse(row.before_json) as EmailSendLogContent,
+    after: JSON.parse(row.after_json) as EmailSendLogContent,
+  }))
 }

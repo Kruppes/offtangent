@@ -1,4 +1,4 @@
-import { registerEmailApprovalNotifier } from '@axiom/core'
+import { emailApprovalWebUrl, formatEmailApprovalAttachmentLine, registerEmailApprovalNotifier } from '@axiom/core'
 import type { EmailApprovalService, EmailSendLogEntry } from '@axiom/core'
 import type { ChatActionRegistry } from './chat-actions.js'
 
@@ -11,13 +11,6 @@ import type { ChatActionRegistry } from './chat-actions.js'
 export const EMAIL_APPROVAL_CHAT_KIND = 'email_approval'
 
 const BODY_PREVIEW_MAX_LENGTH = 400
-
-function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
 
 function truncate(text: string, max: number): string {
   const trimmed = text.trim()
@@ -32,7 +25,7 @@ function detailLines(entry: EmailSendLogEntry): string[] {
   lines.push(`Subject: ${entry.subject}`)
 
   for (const attachment of entry.attachments) {
-    lines.push(`Attachment: ${attachment.filename} (${formatFileSize(attachment.size)})`)
+    lines.push(`Attachment: ${formatEmailApprovalAttachmentLine(attachment)}`)
   }
 
   if (entry.reason) lines.push(`Reason: ${entry.reason}`)
@@ -44,6 +37,9 @@ function formatEmailApprovalRequestText(entry: EmailSendLogEntry): string {
   const body = truncate(entry.bodyText, BODY_PREVIEW_MAX_LENGTH)
   const lines = ['\u2709\uFE0F Email waiting for approval', '', ...detailLines(entry)]
   if (body) lines.push('', body)
+  // Editing and the attachment preview live in the web view only.
+  const url = emailApprovalWebUrl(entry.id)
+  lines.push('', url ? `Edit or preview attachments: ${url}` : 'Edit or preview attachments: Email page of the web UI')
   return lines.join('\n')
 }
 
@@ -51,6 +47,11 @@ function formatEmailApprovalResolutionText(entry: EmailSendLogEntry): string {
   const who = entry.decidedBy ? ` by ${entry.decidedBy}` : ''
 
   if (entry.status === 'rejected') return `\uD83D\uDEAB Rejected${who}`
+  if (entry.status === 'failed' && entry.sendOutcome === 'unknown') {
+    // H4: no one-click retry here; resending needs the confirmation in the web view.
+    const error = entry.errorMessage ? `: ${entry.errorMessage}` : ''
+    return `\u2753 Approved${who}, delivery unclear (it may already have been sent)${error}. Check the Sent folder; resend only via the Email page of the web UI.`
+  }
   if (entry.status === 'failed') {
     const error = entry.errorMessage ? `: ${entry.errorMessage}` : ''
     return `\u26A0\uFE0F Approved${who}, but sending failed${error}`

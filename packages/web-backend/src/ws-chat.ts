@@ -888,7 +888,8 @@ export function setupWebSocketChat(
         inputMode: parsed.attachments?.some(a => a.originalName.startsWith('recording-')) ? 'voice' : 'typed',
       })
 
-      // Turns of one persona are serialized. Tell the client when its message
+      // Turns of one strand are serialized (parallel strands run side by
+      // side, capped by AXIOM_TURN_CONCURRENCY). Tell the client when its message
       // has to wait so a pending turn does not look stuck — `queuedTurn` was
       // sampled BEFORE startTurn, so it never counts this turn itself.
       const steerFrameBase = {

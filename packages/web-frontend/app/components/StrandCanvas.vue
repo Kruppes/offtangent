@@ -114,6 +114,7 @@ import ChatArtifact from './ChatArtifact.vue'
 import { useArtifactsApi } from '~/api/artifacts'
 import { useStrandCanvas } from '~/composables/useStrandCanvas'
 import { onShortcut } from '~/composables/useShortcuts'
+import { escapeOwnedByInnerControl } from '~/utils/shortcuts'
 
 const props = defineProps<{ strandId: string | null }>()
 
@@ -190,8 +191,10 @@ onShortcut('canvas.toggle', () => {
   if (isOpen.value) close()
   else openCanvas()
 })
-onShortcut('dismiss', () => {
+onShortcut('dismiss', (event) => {
   if (!isOpen.value) return false
+  // An open dialog, menu or a field being edited takes this Esc first.
+  if (escapeOwnedByInnerControl(event)) return false
   close()
 })
 

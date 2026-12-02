@@ -110,8 +110,10 @@ describe('agent runtime log safety (review K0-K2-3 #2)', () => {
   it('pre-stream error without fallback: class in the log and in the public chunk text', async () => {
     const { chunks, thrown } = await drive(standIn({ fail: echo }))
     expect(thrown).toBeNull()
+    // `errorClass` is the structured, log-safe class decided at the runtime
+    // boundary (review R2, blocker 2); it carries no provider text.
     expect(chunks).toEqual([
-      { type: 'error', error: 'The model provider reported an error (http_400).' },
+      { type: 'error', error: 'The model provider reported an error (http_400).', errorClass: 'http_400' },
       { type: 'done' },
     ])
     // In-process only: readable, but never enumerated, serialized or inspected.
@@ -145,6 +147,7 @@ describe('agent runtime log safety (review K0-K2-3 #2)', () => {
     expect(chunks).toContainEqual({
       type: 'error',
       error: 'The model provider reported an error (http_400).',
+      errorClass: 'http_400',
     })
     expect(chunks.find(c => c.type === 'error')!.rawError).toBe(`400 invalid request: "${MARKER}"`)
     expect(JSON.stringify(chunks)).not.toContain(MARKER)

@@ -10,6 +10,7 @@ import {
   deleteProvider as deleteProviderConfig,
   deleteLiveModels,
   getAvailableModels,
+  getLiveModelStatus,
   hasLiveModels,
   isDynamicCatalogProvider,
   listCatalogWithLiveModels,
@@ -30,7 +31,7 @@ import {
   updateProviderStatus,
   ProviderNotFoundError,
 } from '@axiom/core'
-import type { AvailableModel, ProviderConfig, ProviderType, ProvidersFile } from '@axiom/core'
+import type { AvailableModel, LiveModelStatus, ProviderConfig, ProviderType, ProvidersFile } from '@axiom/core'
 import type {
   OAuthLoginResponseContract,
   ProviderCreatePayloadContract,
@@ -113,6 +114,8 @@ export interface ProvidersService {
   listProviders: () => { masked: ProvidersFile; decrypted: ProvidersFile }
   getModelsByProviderType: (providerType: string) => AvailableModel[]
   getLiveModels: (providerId: string) => Promise<AvailableModel[]>
+  /** Warnings / filtered-out ids of the last live run (empty for providers without a live list). */
+  getLiveModelStatus: (providerId: string) => LiveModelStatus
   setFallback: (payload: ProviderFallbackUpdatePayloadContract) => { fallbackProvider: string | null; fallbackModel: string | null }
   startOAuthLogin: (payload: ProviderOAuthLoginStartPayloadContract) => Promise<OAuthLoginResponseContract>
   getOAuthStatus: (loginId: string) => Promise<
@@ -202,14 +205,25 @@ export function createProvidersService(options: ProvidersRouterOptions = {}): Pr
     }
   }
 
+  function liveModelStatus(providerId: string): LiveModelStatus {
+    const provider = requireProvider(providerId)
+    if (!hasLiveModels(provider.providerType)) return { warnings: [], rejected: [] }
+    return getLiveModelStatus(provider.id)
+  }
+
   async function getLiveModels(providerId: string): Promise<AvailableModel[]> {
     const provider = requireProvider(providerId)
     if (hasLiveModels(provider.providerType)) {
-      // Kimi Code: refresh the live list (token via getApiKeyForProvider and
-      // its locked refresh), then show catalog + live models. A failed refresh
+      // Live list (Kimi Code, Anthropic, Codex, OpenAI): refresh it (token via
+      // getApiKeyForProvider and its locked refresh), then show catalog + live models. A failed refresh
       // is logged in one line and the last known list is shown.
       await refreshProviderLiveModels(provider.id, { logger: console })
-      return listCatalogWithLiveModels(provider)
+      try {
+        return listCatalogWithLiveModels(provider)
+      } catch {
+        // Review P0-1: no foreign (file system) message reaches the API.
+        throw new Error('live model list could not be read (read_failed)')
+      }
     }
     if (!isDynamicCatalogProvider(provider.providerType)) {
       throw new ProvidersValidationError('Provider type does not use a dynamic catalog')
@@ -790,6 +804,7 @@ export function createProvidersService(options: ProvidersRouterOptions = {}): Pr
     listProviders,
     getModelsByProviderType,
     getLiveModels,
+    getLiveModelStatus: liveModelStatus,
     setFallback,
     startOAuthLogin,
     getOAuthStatus,

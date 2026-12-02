@@ -2,7 +2,7 @@ import { resolveFactWriteScope, contextFactPredicate, type ContextScope } from '
 import type { Database } from './database.js'
 import { normalizeFtsQuery } from './fts-utils.js'
 import { NotFoundError, InvalidInputError } from './errors.js'
-import { embedMemoryBestEffort } from './memory-embeddings.js'
+import { embedMemoryBestEffort, markMemoryVectorsChanged } from './memory-embeddings.js'
 
 export type MemoryProvenance = 'owner' | 'agent' | 'untrusted' | 'system'
 export type MemoryStatus = 'active' | 'superseded'
@@ -322,6 +322,7 @@ export function updateMemory(db: Database, id: number, content: string): void {
   if (result.changes === 0) {
     throw new NotFoundError(`Memory not found: ${id}`)
   }
+  markMemoryVectorsChanged()
   embedMemoryBestEffort(db, id, content)
 }
 

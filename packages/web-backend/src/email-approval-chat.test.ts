@@ -55,6 +55,7 @@ function fakeApprovalService(): EmailApprovalService {
     approve: async (id, decider) => decide('approve', id, decider.name),
     reject: async (id, decider) => decide('reject', id, decider.name),
     retry: async () => { throw new Error('not used') },
+    edit: async () => { throw new Error('not used') },
   }
 }
 
@@ -144,6 +145,25 @@ describe('email approval webchat channel', () => {
     expect(message.text).not.toContain('x'.repeat(500))
   })
 
+  it('shows the attachment checksum and points to the web edit view', async () => {
+    const previous = process.env.PUBLIC_BASE_URL
+    process.env.PUBLIC_BASE_URL = 'https://ot.example.org/'
+    try {
+      const entry = seedEntry({
+        attachments: [{ filename: 'report.pdf', size: 2048, sha256: 'ab12'.repeat(16), frozenPath: 'x/0' }],
+      })
+      await notifyEmailApprovalRequested(entry)
+      const message = lastPublished()
+      expect(message.text).toContain('report.pdf (2.0 KB, SHA-256 ab12ab12ab12\u2026)')
+      expect(message.text).toContain(`https://ot.example.org/email?entry=${entry.id}`)
+      // The frozen copy's server path never leaves the backend in a chat text.
+      expect(message.text).not.toContain('x/0')
+    } finally {
+      if (previous === undefined) delete process.env.PUBLIC_BASE_URL
+      else process.env.PUBLIC_BASE_URL = previous
+    }
+  })
+
   it('ignores entries that are not pending', async () => {
     await notifyEmailApprovalRequested(seedEntry({ status: 'sent' }))
     expect(published).toHaveLength(0)
@@ -186,6 +206,27 @@ describe('email approval webchat channel', () => {
     expect(event.type).toBe('chat_action_resolved')
     expect(event.message.messageId).toBe(lastPublished().messageId)
     expect(event.message.resolution).toBe('\uD83D\uDEAB Rejected by bob')
+    expect(decisions).toHaveLength(0)
+  })
+
+  it('says honestly that delivery is unclear and offers no retry button (H4)', async () => {
+    const entry = seedEntry()
+    await notifyEmailApprovalRequested(entry)
+
+    await notifyEmailApprovalResolved({
+      ...entry,
+      status: 'failed',
+      sendOutcome: 'unknown',
+      decidedBy: 'bob',
+      errorMessage: 'connection reset after DATA',
+    })
+
+    const event = published[published.length - 1]!
+    expect(event.type).toBe('chat_action_resolved')
+    expect(event.message.resolution).toContain('delivery unclear')
+    expect(event.message.resolution).toContain('may already have been sent')
+    expect(event.message.resolution).toContain('Sent folder')
+    expect(event.message.resolution).not.toMatch(/sending failed/i)
     expect(decisions).toHaveLength(0)
   })
 

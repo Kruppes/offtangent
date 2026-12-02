@@ -1,11 +1,21 @@
 import { isRetryableAssistantError } from '@earendil-works/pi-ai'
 import { isDeterministicOverflowError } from './request-overflow-guard.js'
-import type { AssistantMessage, RetryPolicy } from '@earendil-works/pi-ai'
+import type { AssistantMessage, RetryPolicy as PiRetryPolicy } from '@earendil-works/pi-ai'
 import { loadConfig, warnConfigReadFailed } from './config.js'
 import { DEFAULT_RETRY_SETTINGS } from './contracts/settings.js'
 import type { RetryInfo } from './agent-runtime-types.js'
 
-export type { RetryPolicy }
+/**
+ * pi-ai's turn retry policy plus Offtangent's optional transport setting.
+ * `taskTransportRetries`: transport-level retries (pi-ai `maxRetries`) per LLM
+ * request of a background task / sub-agent. Unset = provider-dependent
+ * default (see `resolveTransportMaxRetries` in provider-config.ts). Chat
+ * requests ignore it (they keep at most one transport retry because the
+ * whole turn is retried by turn-runner).
+ */
+export interface RetryPolicy extends PiRetryPolicy {
+  taskTransportRetries?: number
+}
 
 export const DEFAULT_RETRY_ENABLED = DEFAULT_RETRY_SETTINGS.enabled
 export const DEFAULT_RETRY_MAX_RETRIES = DEFAULT_RETRY_SETTINGS.maxRetries
@@ -22,6 +32,7 @@ interface RetrySettingsFile {
     enabled?: unknown
     maxRetries?: unknown
     baseDelayMs?: unknown
+    taskTransportRetries?: unknown
   }
 }
 
@@ -49,10 +60,13 @@ export function loadRetryPolicy(
     retry = undefined
   }
 
+  const taskTransportRetries = nonNegativeInteger(retry?.taskTransportRetries, -1)
   return {
     enabled: typeof retry?.enabled === 'boolean' ? retry.enabled : DEFAULT_RETRY_ENABLED,
     maxRetries: nonNegativeInteger(retry?.maxRetries, DEFAULT_RETRY_MAX_RETRIES),
     baseDelayMs: positiveNumber(retry?.baseDelayMs, DEFAULT_RETRY_BASE_DELAY_MS),
+    // Optional: only present when settings.json carries a valid value.
+    ...(taskTransportRetries >= 0 ? { taskTransportRetries } : {}),
   }
 }
 
@@ -69,6 +83,7 @@ export function isRetryableTurnError(errorMessage: string): boolean {
   // marker; a 4xx (not 429) overflow is recognised by the guard's classifier.
   // 429/5xx stay transient even when their text mentions context lengths.
   if (isDeterministicOverflowError(errorMessage)) return false
+  if (isTransientCapacityError(errorMessage)) return true
   return isRetryableAssistantError({
     role: 'assistant',
     content: [],
@@ -76,6 +91,47 @@ export function isRetryableTurnError(errorMessage: string): boolean {
     errorMessage,
   } as unknown as AssistantMessage)
 }
+
+/**
+ * HTTP 507 (Insufficient Storage) and the oMLX "does not fit under the dynamic
+ * memory ceiling" text: a local runner under RAM pressure, transient while a
+ * model is unloaded/reloaded (4-5 s on oMLX). pi-ai's classifier only knows
+ * 429/500/502/503/504/520/524, so these would fail fast without this check.
+ *
+ * Rules (review N1):
+ * - 507 must be STATED as a status: leading `507 ...` (SDK `${status} ${msg}`
+ *   format), `HTTP 507`, `status 507`, `"status":507`, `status code: 507`,
+ *   `error: 507`, `error code 507`, `API error (507)`, `Request failed: 507`. A 507 followed by a
+ *   count or position word (`507 tokens`, `HTTP 507 in url path`) is a number
+ *   in free text, not a status.
+ * - "insufficient storage" alone is no evidence (a 400 upload error, a full
+ *   disk/ENOSPC): it counts only as the reason phrase of a stated 507, and
+ *   then the 507 alone already decides.
+ * - "memory ceiling" counts unless a 4xx status is stated (a client error that
+ *   merely mentions a ceiling, e.g. a tool limit, is deterministic).
+ */
+export function isTransientCapacityError(errorMessage: string): boolean {
+  if (STATED_507.test(errorMessage)) return true
+  return MEMORY_CEILING.test(errorMessage) && !STATED_4XX.test(errorMessage)
+}
+
+/** Free-text continuations after a number that make it a count, not a status. */
+const NOT_A_COUNT = String.raw`(?!\s*(?:tokens?|bytes?|chars?|characters?|words?|lines?|items?|messages?|files?|rows?|ms|seconds?|minutes?|[kmg]i?b|in|of|at|on|for|from|to)\b)`
+/**
+ * Status keywords that may precede a stated code: `HTTP 507`, `"status":507`,
+ * `error code: 507`, `Request failed: 507` / `Request failed with status code
+ * 507` (review r2 F6).
+ */
+const STATUS_KEYWORD = String.raw`\b(?:HTTP(?:\/[\d.]+)?|status(?:[ _]?code)?|error(?:[ _]?code)?|request failed(?: with status(?: code)?)?)"?\s*[:=]?\s*"?`
+const statedStatus = (code: string): RegExp => new RegExp(
+  String.raw`^\s*(?:HTTP(?:\/[\d.]+)?\s+)?${code}(?=[\s:{,.)]|$)${NOT_A_COUNT}`
+  + String.raw`|${STATUS_KEYWORD}${code}\b${NOT_A_COUNT}`
+  + String.raw`|\bAPI error \(${code}\)`,
+  'i',
+)
+const STATED_507 = statedStatus('507')
+const STATED_4XX = statedStatus('4\\d\\d')
+const MEMORY_CEILING = /\bmemory ceiling\b/i
 
 /**
  * Recognize the AbortError text a cancelled fetch/stream produces ("This

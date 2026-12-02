@@ -7,6 +7,27 @@ import { resolveProviderModelInput } from './provider-config.js'
 import { normalizeAttachedSkills } from './attached-skills.js'
 import { parseOutputSchema } from './task-output-schema.js'
 import { parseWorkerProfileInput } from './lean-worker-profile.js'
+import { validateCronGoal, type CronGoalRunContext } from './goal-create.js'
+import type { CronGoalParams } from './scheduled-task-store.js'
+import { DEFAULT_CATCHUP_WINDOW_MINUTES, MAX_CATCHUP_WINDOW_MINUTES, effectiveCatchupWindowMinutes, validateCatchupWindowMinutes } from './cron-catchup.js'
+
+/** Catch-up window parameter shared by create_cronjob / edit_cronjob (plan scheduler-catchup). */
+function catchupWindowSchemaField() {
+  return {
+    catchup_window_minutes: Type.Optional(Type.Integer({
+      minimum: 0,
+      maximum: MAX_CATCHUP_WINDOW_MINUTES,
+      description: `Catch-up window in minutes: a run missed because of a restart, a stall or a pause is started late, once, if its slot is at most this old; older missed slots are only reported. Default ${DEFAULT_CATCHUP_WINDOW_MINUTES}. 0 = never catch up (only report). On edit_cronjob omit to keep the current value.`,
+    })),
+  }
+}
+
+/** Human-readable catch-up window for tool output. */
+function catchupWindowLabel(task: { catchupWindowMinutes: number | null }): string {
+  const minutes = effectiveCatchupWindowMinutes(task)
+  if (minutes === 0) return 'off (never catch up, only report)'
+  return `${minutes} min${task.catchupWindowMinutes === null ? ' (default)' : ''}`
+}
 
 /**
  * Resolve the (provider, model) pair a user may pass to a cronjob tool into
@@ -35,6 +56,55 @@ export interface CronjobToolsOptions {
   taskRuntime: TaskRuntimeScheduleBoundary
   /** Returns the agentId of the persona runtime currently executing the tool call */
   getCurrentAgentId?: () => string | undefined
+  /** Goal mode for cronjobs (Spec v2 §2.2); same fallbacks as the scheduler. */
+  goal?: Omit<CronGoalRunContext, 'now' | 'workerProfile' | 'modelContextWindow'> & {
+    /** Live defaults (settings.json `tasks.goal.*`); wins over `defaults`. */
+    getDefaults?: () => CronGoalRunContext['defaults']
+  }
+}
+
+const GOAL_FIELDS = ['goal_condition', 'goal_check_id', 'max_rounds', 'goal_deadline_minutes', 'goal_budget_usd', 'goal_max_context_tokens', 'goal_worktree'] as const
+
+function goalSchemaFields() {
+  return {
+    goal_condition: Type.Optional(Type.String({
+      description: 'Goal mode (opt-in): verifiable end condition every run is checked against. Needs goal_check_id (approved check); each run is its own goal run (cron default rounds and budget, no rounds across runs). Only for action_type "task". On edit_cronjob an empty string switches goal mode off.',
+    })),
+    goal_check_id: Type.Optional(Type.String({ description: 'Id of an approved check definition (required with goal_condition for cronjobs).' })),
+    max_rounds: Type.Optional(Type.Number({ description: 'Goal mode: rounds per run (1–5).' })),
+    goal_deadline_minutes: Type.Optional(Type.Number({ description: 'Goal mode: absolute deadline per run in minutes.' })),
+    goal_budget_usd: Type.Optional(Type.Number({ description: 'Goal mode: money budget per run in USD (default: half of the task default).' })),
+    goal_max_context_tokens: Type.Optional(Type.Number({ description: 'Goal mode: context budget per run in tokens.' })),
+    goal_worktree: Type.Optional(Type.String({ description: 'Goal mode: absolute path of the worktree the check runs in (a directory inside the goal worktree area, no symlinks). Required when the check cwd is <worktree>.' })),
+  }
+}
+
+/**
+ * Parses + validates the goal fields of a cronjob tool call (§2.2).
+ * `undefined` = no goal field given, `null` = goal mode off.
+ */
+function resolveCronGoalInput(
+  params: Record<string, unknown>,
+  ctx: { actionType: ScheduledTaskActionType; workerProfile: string | null; options: CronjobToolsOptions; editing: boolean },
+): { ok: true; goal: CronGoalParams | null | undefined } | { ok: false; error: string } {
+  const given = GOAL_FIELDS.filter((k) => params[k] !== undefined && params[k] !== null)
+  if (given.length === 0) return { ok: true, goal: undefined }
+  if (ctx.editing && params.goal_condition === '' ) return { ok: true, goal: null }
+  if (ctx.actionType !== 'task') return { ok: false, error: 'goal mode needs action_type "task"' }
+  const input: Record<string, unknown> = {}
+  for (const k of given) input[k] = params[k]
+  const g = ctx.options.goal
+  const v = validateCronGoal(input, {
+    maxDurationMinutes: g?.maxDurationMinutes ?? 30,
+    systemMaxDurationMinutes: g?.systemMaxDurationMinutes ?? 60,
+    workerProfile: ctx.workerProfile,
+    defaults: g?.getDefaults?.() ?? g?.defaults,
+    checksDir: g?.checksDir,
+    checksProbe: g?.checksProbe,
+  })
+  if (!v.ok) return v
+  if (!v.goal) return { ok: false, error: 'goal fields require goal_condition' }
+  return { ok: true, goal: input as unknown as CronGoalParams }
 }
 
 function looksLikeDynamicTaskRequest(name: string, message: string): boolean {
@@ -111,9 +181,12 @@ export function createCronjobTool(options: CronjobToolsOptions): AgentTool {
           description: 'Optional JSON Schema (JSON string, type "object") every run\'s SUMMARY must satisfy. Required with worker_profile "lean_local". Only for action_type "task".',
         })
       ),
+      ...goalSchemaFields(),
+      ...catchupWindowSchemaField(),
     }),
     execute: async (_toolCallId, params) => {
-      const { prompt, name, schedule, action_type, provider, model, attached_skills, agent_id, worker_profile, output_schema } = params as {
+      const { prompt, name, schedule, action_type, provider, model, attached_skills, agent_id, worker_profile, output_schema, catchup_window_minutes } = params as {
+        catchup_window_minutes?: number
         worker_profile?: string
         output_schema?: string
         prompt: string
@@ -127,6 +200,11 @@ export function createCronjobTool(options: CronjobToolsOptions): AgentTool {
       }
 
       try {
+        const catchupError = validateCatchupWindowMinutes(catchup_window_minutes)
+        if (catchupError) {
+          return { content: [{ type: 'text' as const, text: `Error: ${catchupError}` }], details: { error: true } }
+        }
+
         // Validate cron expression
         const validationError = validateCronExpression(schedule)
         if (validationError) {
@@ -174,6 +252,12 @@ export function createCronjobTool(options: CronjobToolsOptions): AgentTool {
           }
         }
 
+        // Goal mode (§2.2): validated now; the scheduler validates again per run.
+        const goalResolved = resolveCronGoalInput(params as Record<string, unknown>, { actionType, workerProfile, options, editing: false })
+        if (!goalResolved.ok) {
+          return { content: [{ type: 'text' as const, text: `Error: ${goalResolved.error}` }], details: { error: true } }
+        }
+
         // Resolve agentId: explicit param > current persona > 'main'
         const resolvedAgentId = agent_id ?? options.getCurrentAgentId?.() ?? 'main'
 
@@ -190,6 +274,8 @@ export function createCronjobTool(options: CronjobToolsOptions): AgentTool {
           agentId: resolvedAgentId,
           ...(workerProfile ? { workerProfile } : {}),
           ...(outputSchema ? { outputSchema } : {}),
+          ...(goalResolved.goal ? { goal: goalResolved.goal } : {}),
+          ...(catchup_window_minutes !== undefined ? { catchupWindowMinutes: catchup_window_minutes } : {}),
         })
 
         // Register with scheduler
@@ -206,7 +292,7 @@ export function createCronjobTool(options: CronjobToolsOptions): AgentTool {
         return {
           content: [{
             type: 'text' as const,
-            text: `Cronjob created successfully.\n\nID: ${scheduledTask.id}\nName: ${name}\nSchedule: ${humanSchedule} (${schedule})\nAction: ${actionLabel}\nAgent: ${resolvedAgentId}\n${providerLabel ? `Provider: ${providerLabel}\n` : ''}${attachedSkillsLine}Status: Enabled\n\nThe cronjob is now active and will run on the specified schedule.`,
+            text: `Cronjob created successfully.\n\nID: ${scheduledTask.id}\nName: ${name}\nSchedule: ${humanSchedule} (${schedule})\nAction: ${actionLabel}\nAgent: ${resolvedAgentId}\n${providerLabel ? `Provider: ${providerLabel}\n` : ''}${attachedSkillsLine}${scheduledTask.goal ? `Goal: ${scheduledTask.goal.goal_condition} (check ${scheduledTask.goal.goal_check_id})\n` : ''}Catch-up window: ${catchupWindowLabel(scheduledTask)}\nStatus: Enabled\n\nThe cronjob is now active and will run on the specified schedule.`,
           }],
           details: {
             cronjobId: scheduledTask.id,
@@ -290,10 +376,13 @@ export function editCronjobTool(options: CronjobToolsOptions): AgentTool {
           description: 'Change the persona agent ID this cronjob belongs to.',
         })
       ),
+      ...goalSchemaFields(),
+      ...catchupWindowSchemaField(),
     }),
     execute: async (_toolCallId, params) => {
-      const { id, prompt, name, schedule, action_type, provider, model, enabled, attached_skills, agent_id } = params as {
+      const { id, prompt, name, schedule, action_type, provider, model, enabled, attached_skills, agent_id, catchup_window_minutes } = params as {
         id: string
+        catchup_window_minutes?: number
         prompt?: string
         name?: string
         schedule?: string
@@ -313,6 +402,11 @@ export function editCronjobTool(options: CronjobToolsOptions): AgentTool {
             content: [{ type: 'text' as const, text: `Error: Cronjob "${id}" not found.` }],
             details: { error: true },
           }
+        }
+
+        const catchupError = validateCatchupWindowMinutes(catchup_window_minutes)
+        if (catchupError) {
+          return { content: [{ type: 'text' as const, text: `Error: ${catchupError}` }], details: { error: true } }
         }
 
         // Validate schedule if provided
@@ -354,6 +448,20 @@ export function editCronjobTool(options: CronjobToolsOptions): AgentTool {
           ? undefined
           : normalizeAttachedSkills(attached_skills)
 
+        // Goal mode (§2.2): a given goal field replaces the whole stored goal.
+        const goalResolved = resolveCronGoalInput(params as Record<string, unknown>, {
+          actionType: actionType ?? existing.actionType,
+          workerProfile: existing.workerProfile,
+          options,
+          editing: true,
+        })
+        if (!goalResolved.ok) {
+          return { content: [{ type: 'text' as const, text: `Error: ${goalResolved.error}` }], details: { error: true } }
+        }
+        if (goalResolved.goal === undefined && existing.goal && actionType === 'injection') {
+          return { content: [{ type: 'text' as const, text: 'Error: this cronjob has goal mode; switch it off (goal_condition: "") before changing action_type to "injection".' }], details: { error: true } }
+        }
+
         // Update in DB
         const updated = options.taskRuntime.update(id, {
           prompt,
@@ -364,6 +472,8 @@ export function editCronjobTool(options: CronjobToolsOptions): AgentTool {
           enabled,
           attachedSkills: attachedSkillsUpdate,
           agentId: agent_id,
+          ...(goalResolved.goal !== undefined ? { goal: goalResolved.goal } : {}),
+          ...(catchup_window_minutes !== undefined ? { catchupWindowMinutes: catchup_window_minutes } : {}),
         })
 
         if (!updated) {
@@ -387,7 +497,7 @@ export function editCronjobTool(options: CronjobToolsOptions): AgentTool {
         return {
           content: [{
             type: 'text' as const,
-            text: `Cronjob updated successfully.\n\nID: ${updated.id}\nName: ${updated.name}\nSchedule: ${humanSchedule} (${updated.schedule})\nAction: ${actionLabel}\nAgent: ${updated.agentId}\nProvider: ${updated.provider ?? 'default'}\nAttached skills: ${attachedSkillsText}\nStatus: ${updated.enabled ? 'Enabled' : 'Disabled'}`,
+            text: `Cronjob updated successfully.\n\nID: ${updated.id}\nName: ${updated.name}\nSchedule: ${humanSchedule} (${updated.schedule})\nAction: ${actionLabel}\nAgent: ${updated.agentId}\nProvider: ${updated.provider ?? 'default'}\nAttached skills: ${attachedSkillsText}\nCatch-up window: ${catchupWindowLabel(updated)}\nStatus: ${updated.enabled ? 'Enabled' : 'Disabled'}`,
           }],
           details: {
             cronjobId: updated.id,
@@ -554,7 +664,7 @@ export function listCronjobsTool(options: CronjobToolsOptions): AgentTool {
             ? `\n  Attached skills: ${cj.attachedSkills.join(', ')}`
             : ''
 
-          return `\u2022 [${status}] ${cj.name}\n  ID: ${cj.id}\n  Schedule: ${humanSchedule} (${cj.schedule})\n  Action: ${actionLabel}\n  Agent: ${cj.agentId}\n  Provider: ${cj.provider ?? 'default'}${attachedSkillsLine}\n  Last run: ${lastRun}${nextRunsStr}`
+          return `\u2022 [${status}] ${cj.name}\n  ID: ${cj.id}\n  Schedule: ${humanSchedule} (${cj.schedule})\n  Action: ${actionLabel}\n  Agent: ${cj.agentId}\n  Provider: ${cj.provider ?? 'default'}${attachedSkillsLine}${cj.goal ? `\n  Goal: ${cj.goal.goal_check_id}` : ''}\n  Catch-up window: ${catchupWindowLabel(cj)}\n  Last run: ${lastRun}${nextRunsStr}`
         })
 
         return {
@@ -618,6 +728,9 @@ export function getCronjobTool(options: CronjobToolsOptions): AgentTool {
           `Agent: ${cj.agentId}`,
           `Provider: ${cj.provider ?? 'default'}`,
           `Attached skills: ${attachedSkillsText}`,
+          `Goal: ${cj.goal ? `${cj.goal.goal_condition} (check ${cj.goal.goal_check_id})` : 'off'}`,
+          `Catch-up window: ${catchupWindowLabel(cj)}`,
+          `Last slot accounted for: ${cj.lastSlotAt ?? 'none'}`,
           `Last run: ${lastRun}`,
           ``,
           `Prompt:`,

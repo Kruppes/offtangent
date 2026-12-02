@@ -130,6 +130,36 @@ export function isEditableElement(el: unknown): boolean {
   return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file', 'image'].includes(type)
 }
 
+/**
+ * Open layers that handle Esc themselves. Reka portals dialogs, sheets, menus
+ * and list boxes to <body> and listens for Esc on window AFTER the shell's
+ * listener, so they are looked up document-wide, not around the event target.
+ * The shell's own floating drawer marks itself with aria-modal.
+ */
+export const ESCAPE_LAYER_SELECTOR = [
+  '[role="dialog"][data-state="open"]',
+  '[role="alertdialog"][data-state="open"]',
+  '[role="menu"][data-state="open"]',
+  '[role="listbox"][data-state="open"]',
+  '[aria-modal="true"]',
+].join(', ')
+
+/**
+ * Esc belongs to an inner control before a page-level step back (W3): a field
+ * being typed in keeps it (and may cancel its own edit), and an open dialog,
+ * sheet, menu or list box closes first. A `dismiss` handler that only changes
+ * the view (canvas -> history) returns `false` while this holds, so the key
+ * reaches the control that owns it; the next Esc on free space steps back.
+ */
+export function escapeOwnedByInnerControl(
+  event: { target?: unknown },
+  doc: { activeElement?: unknown; querySelector(selector: string): unknown } | null =
+    typeof document !== 'undefined' ? document : null,
+): boolean {
+  if (isEditableElement(event.target) || isEditableElement(doc?.activeElement)) return true
+  return Boolean(doc?.querySelector(ESCAPE_LAYER_SELECTOR))
+}
+
 export interface ResolveContext {
   /** Focus (or the event target) is a text-entry element. */
   editable: boolean

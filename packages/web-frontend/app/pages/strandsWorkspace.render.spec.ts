@@ -65,12 +65,12 @@ function loadPage(): Component {
   return exports.default!
 }
 const tier = Vue.ref<'one' | 'two' | 'three'>('three')
-const shell = { tier }
+const shell = { tier, strandFocus: Vue.ref(false), listDrawer: Vue.ref(false) }
 const route = Vue.reactive({ params: {} as Record<string, string>, query: {} as Record<string, string> })
 const apps: Vue.App[] = []
 function mount() {
   vi.stubGlobal('useRoute', () => route)
-  for (const name of ['computed', 'ref', 'watch'] as const) vi.stubGlobal(name, Vue[name])
+  for (const name of ['computed', 'ref', 'watch', 'onBeforeUnmount'] as const) vi.stubGlobal(name, Vue[name])
   const root = node('root')
   const app = renderer.createApp(loadPage())
   app.config.globalProperties.$t = ((key: string) => key) as typeof app.config.globalProperties.$t
@@ -83,6 +83,7 @@ function mount() {
 function all(root: Node): Node[] { return [root, ...root.children.flatMap(all)] }
 const byId = (root: Node, id: string) => all(root).find(n => n.props['data-testid'] === id)
 afterEach(() => {
+  shell.listDrawer.value = false
   apps.splice(0).forEach(app => app.unmount())
   listProps.splice(0)
   vi.unstubAllGlobals()
@@ -101,17 +102,29 @@ describe('strand workspace', () => {
     expect(byId(root, 'strand-overview-link')).toBeUndefined()
     expect(listProps.at(-1)).toMatchObject({ compact: false, activeId: null })
   })
-  it('shrinks the list to the 304 px side column once a strand is open', async () => {
+  it('keeps the list as a 304 px drawer, closed by default, once a strand is open', async () => {
     tier.value = 'three'; route.params = { id: 'abc' }; route.query = { pinned: '1', keep: 'x' }
     const root = mount(); await nextTick()
     const list = byId(root, 'strand-list-column')!
     expect(byId(root, 'strand-workspace')!.props['data-list-mode']).toBe('side')
-    expect(list.props.style).toEqual({ width: `${shellLayout.LIST_WIDTH}px` })
+    // Strand view: no permanent list column, the conversation gets the width.
+    expect(list.style.display).toBe('none')
+    expect(shell.strandFocus.value).toBe(true)
+    expect(byId(root, 'strand-list-scrim')).toBeUndefined()
+    shell.listDrawer.value = true; await nextTick()
+    expect(list.style.display).not.toBe('none')
+    expect(list.props.style).toEqual({ width: `min(${shellLayout.LIST_WIDTH}px, 100%)` })
     expect(shellLayout.LIST_WIDTH).toBe(304)
-    expect(String(list.props.class)).toContain('shrink-0')
+    expect(list.props['data-drawer']).toBe('true')
+    expect(String(list.props.class)).toContain('absolute')
+    expect(byId(root, 'strand-list-scrim')).toBeTruthy()
     const conversation = byId(root, 'strand-conversation-column')!
     expect(String(conversation.props.class)).toContain('[view-transition-name:strand-conversation]')
     expect(listProps.at(-1)).toMatchObject({ compact: true, activeId: 'abc', morphId: 'abc' })
+    // Opening another strand closes the drawer again.
+    route.params = { id: 'def' }; await nextTick()
+    expect(shell.listDrawer.value).toBe(false)
+    expect(list.style.display).toBe('none')
   })
   it('goes back to the overview and keeps the morph target', async () => {
     tier.value = 'two'; route.params = { id: 'abc' }; route.query = {}

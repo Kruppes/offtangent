@@ -43,8 +43,10 @@ interface Node {
   children: Node[]
   parent: Node | null
   addEventListener: () => void
+  /** `v-show` writes `style.display` (the strand head folds its details). */
+  style: Record<string, string>
 }
-const node = (tag: string, text = ''): Node => ({ tag, text, props: {}, children: [], parent: null, addEventListener: () => {} })
+const node = (tag: string, text = ''): Node => ({ tag, text, props: {}, children: [], parent: null, addEventListener: () => {}, style: {} })
 const renderer = createRenderer<Node, Node>({
   createElement: tag => node(tag),
   createText: text => node('#text', text),

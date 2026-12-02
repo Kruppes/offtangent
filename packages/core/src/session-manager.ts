@@ -98,6 +98,8 @@ interface ThreadRow {
 const THREAD_COLUMNS =
   'id, agent_id, title, pinned, archived, project_id, started_at, last_activity, ended_at, message_count, '
   + 'parent_strand_id, forked_at, working_mode, title_source, title_updated_at, previous_title'
+/** THREAD_COLUMNS prefixed with the table, for queries that join `sessions`. */
+const THREAD_COLUMNS_QUALIFIED = THREAD_COLUMNS.split(', ').map(column => `sessions.${column}`).join(', ')
 
 /**
  * Normalize a user-supplied thread title: trimmed, capped, and `null` for
@@ -238,6 +240,17 @@ export interface ListThreadsOptions {
    * order is applied by the caller). An empty list matches nothing.
    */
   ids?: string[]
+  /**
+   * Search hit classes (`?q=`), best class first, e.g. `[titleHits,
+   * previewHits]`. Rows in an earlier class sort before rows of a later one,
+   * rows in no class come last; inside a class the usual order (pinned, then
+   * latest activity) holds. Applied in SQL before LIMIT/OFFSET, with `id` as
+   * the final tiebreaker so pages stay disjoint and complete. Setting it
+   * (even to `[]`) marks a search: ids and classes are then bound as a single
+   * JSON parameter, so any number of hits fits, and with `nowOnly` the class
+   * still comes before the now rank.
+   */
+  matchClasses?: readonly (readonly string[])[]
   /** Only strands in the now set, ordered by rank. */
   nowOnly?: boolean
 }
@@ -1658,25 +1671,70 @@ export class SessionManager {
       idFilter = idFilter ? idFilter.filter(id => nowRanks.has(id)) : now
     }
     if (options.ids) {
-      const wanted = options.ids
-      idFilter = idFilter ? idFilter.filter(id => wanted.includes(id)) : [...wanted]
+      const wanted = new Set(options.ids)
+      idFilter = idFilter ? idFilter.filter(id => wanted.has(id)) : [...options.ids]
     }
-    if (idFilter) {
-      if (idFilter.length === 0) return []
+    if (idFilter && idFilter.length === 0) return []
+
+    // Search (`matchClasses` set): the hit ids and their class travel as ONE
+    // JSON parameter, joined through a CTE. The number of bound variables
+    // stays constant however many strands match (no `IN (?, ?, ...)` that
+    // runs into SQLITE_MAX_VARIABLE_NUMBER), the class is ranked in SQL before
+    // LIMIT/OFFSET, and `id` is always the last key so pages never depend on
+    // the query plan. Without `matchClasses` the SQL is exactly the old one.
+    const search = options.matchClasses !== undefined
+    const classOf = new Map<string, number>()
+    let fromClause = 'sessions'
+    let withClause = ''
+    let classOrder = ''
+    let tiebreak = ''
+    const headParams: unknown[] = []
+    if (search) {
+      const classes = options.matchClasses ?? []
+      classes.forEach((group, index) => {
+        for (const id of group) if (!classOf.has(id)) classOf.set(id, index)
+      })
+      const rest = classes.length
+      const members = idFilter ?? [...classOf.keys()]
+      const pairs = [...new Set(members)].map(id => [id, classOf.get(id) ?? rest])
+      withClause = `WITH search_hit(hit_id, hit_class) AS MATERIALIZED (
+         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+       ) `
+      headParams.push(JSON.stringify(pairs))
+      // A given id list restricts the rows (inner join, indexed lookup of
+      // sessions by id). Class lists alone only order the rows, every other
+      // row sorting last; a LEFT JOIN would rescan the unindexed CTE for every
+      // session (quadratic), so each class is an uncorrelated `IN (SELECT …)`,
+      // which SQLite evaluates once into an ephemeral index.
+      if (idFilter) {
+        fromClause = 'search_hit JOIN sessions ON sessions.id = search_hit.hit_id'
+        classOrder = 'hit_class, '
+      } else {
+        const arms = classes.map((_, index) => `WHEN sessions.id IN (SELECT hit_id FROM search_hit WHERE hit_class = ${index}) THEN ${index}`)
+        classOrder = arms.length ? `CASE ${arms.join(' ')} ELSE ${rest} END, ` : ''
+      }
+      tiebreak = ', sessions.id'
+    } else if (idFilter) {
       where.push(`id IN (${idFilter.map(() => '?').join(', ')})`)
       params.push(...idFilter)
     }
 
     const rows = this.db.prepare(
-      `SELECT ${THREAD_COLUMNS}
-       FROM sessions
+      `${withClause}SELECT ${search ? THREAD_COLUMNS_QUALIFIED : THREAD_COLUMNS}
+       FROM ${fromClause}
        WHERE ${where.join(' AND ')}
-       ORDER BY pinned DESC, COALESCE(last_activity, started_at) DESC, started_at DESC
+       ORDER BY ${classOrder}pinned DESC, COALESCE(last_activity, started_at) DESC, started_at DESC${tiebreak}
        LIMIT ? OFFSET ?`
-    ).all(...params, limit, offset) as ThreadRow[]
+    ).all(...headParams, ...params, limit, offset) as ThreadRow[]
 
     const threads = rows.map(row => this.toThread(userId, row, nowRanks))
-    if (options.nowOnly) threads.sort((a, b) => (a.nowRank ?? 99) - (b.nowRank ?? 99))
+    if (options.nowOnly) {
+      // Stable sort: in a search the hit class stays the first key and the
+      // now rank only orders strands inside one class.
+      const rest = options.matchClasses?.length ?? 0
+      const cls = (id: string) => (search ? classOf.get(id) ?? rest : 0)
+      threads.sort((a, b) => cls(a.id) - cls(b.id) || (a.nowRank ?? 99) - (b.nowRank ?? 99))
+    }
     return threads
   }
 

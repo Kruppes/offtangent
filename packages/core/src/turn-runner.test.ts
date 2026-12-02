@@ -1044,6 +1044,44 @@ describe('TurnRunner', () => {
       expect(error.chunk.error).not.toContain('billing')
     })
 
+    it('retries a 507 / memory-ceiling failure of a local runner reloading its model', async () => {
+      const db = freshDb()
+      const { agent, calls } = sequenceAgent([
+        [{ type: 'error', error: '507 Insufficient Storage' }],
+        [{ type: 'error', error: 'Model does not fit under the dynamic memory ceiling (40.0 GB)' }],
+        [{ type: 'text', text: 'Reloaded.' }, { type: 'done' }],
+      ])
+      const runner = startRunner(db, agent, { retryPolicy: { maxRetries: 3, baseDelayMs: 1 } })
+
+      const events: TurnEvent[] = []
+      runner.subscribe(USER_ID, collect(events))
+      runner.startTurn({ userId: USER_ID, sessionId: SESSION_ID, text: 'hi' })
+      await waitFor(() => !runner.hasActiveTurn(USER_ID))
+
+      expect(calls).toEqual(['sendMessage', 'retryTurn', 'retryTurn'])
+      expect(chunkTypes(events)).toEqual(['retry_scheduled', 'retry_scheduled', 'text', 'done'])
+    })
+
+    it('fails fast on a 400 / 401 provider error', async () => {
+      for (const failure of ['400 Bad Request: invalid tool schema', '401 Unauthorized: invalid api key']) {
+        const db = freshDb()
+        const { agent, calls } = sequenceAgent([
+          [{ type: 'error', error: failure }],
+          [{ type: 'text', text: 'never reached' }, { type: 'done' }],
+        ])
+        const runner = startRunner(db, agent, { retryPolicy: { maxRetries: 3, baseDelayMs: 1 } })
+
+        const events: TurnEvent[] = []
+        runner.subscribe(USER_ID, collect(events))
+        runner.startTurn({ userId: USER_ID, sessionId: SESSION_ID, text: 'hi' })
+        await waitFor(() => !runner.hasActiveTurn(USER_ID))
+
+        expect(calls, failure).toHaveLength(1)
+        expect(retryChunks(events), failure).toEqual([])
+        expect(chunkTypes(events), failure).toEqual(['error', 'done'])
+      }
+    })
+
     it('ends in a terminal error chunk once the retry budget is exhausted', async () => {
       vi.useFakeTimers()
       const db = freshDb()
@@ -1462,7 +1500,7 @@ describe('TurnRunner strand-scoped abort', () => {
     expect(runner.abortTurnInSession(USER_ID, SESSION_A)).toBe(false)
   })
 
-  it('stopping a streaming turn in A lets the queued turn of the same persona in B start', async () => {
+  it('a parallel strand of the same persona starts at once, and stopping A leaves it running', async () => {
     const db = freshDb()
     const { agent, push, finish, started } = perSessionAgent()
     const runner = startRunner(db, agent)
@@ -1473,11 +1511,14 @@ describe('TurnRunner strand-scoped abort', () => {
     runner.startTurn({ userId: USER_ID, sessionId: SESSION_B, explicitSessionId: SESSION_B, text: 'b' })
     push(SESSION_A, { type: 'text', text: 'A1' })
     await waitFor(() => sessionChunks(events, SESSION_A).length === 1)
-    expect(started).toEqual([SESSION_A])
+    // Execution chain per strand since 2026-11-22: B does not wait for A.
+    await waitFor(() => started.includes(SESSION_B))
+    expect(started).toEqual([SESSION_A, SESSION_B])
     expect(runner.hasActiveTurnInSession(USER_ID, SESSION_B)).toBe(true)
 
     expect(runner.abortTurnInSession(USER_ID, SESSION_A)).toBe(true)
-    await waitFor(() => started.includes(SESSION_B))
+    expect(agent.abort).toHaveBeenCalledWith(expect.objectContaining({ sessionId: SESSION_A }))
+    expect(agent.abort).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: SESSION_B }))
     push(SESSION_B, { type: 'text', text: 'B1' })
     finish(SESSION_B)
     await waitFor(() => !runner.hasActiveTurn(USER_ID))
@@ -1493,7 +1534,10 @@ describe('TurnRunner strand-scoped abort', () => {
     runner.subscribe(USER_ID, collect(events))
 
     runner.startTurn({ userId: USER_ID, sessionId: SESSION_A, explicitSessionId: SESSION_A, text: 'a' })
-    runner.startTurn({ userId: USER_ID, sessionId: SESSION_B, explicitSessionId: SESSION_B, text: 'b' })
+    // Without an explicit strand (Telegram-style) B is a persona-wide barrier
+    // and still queues behind A (strands with an id run in parallel since
+    // 2026-11-22).
+    runner.startTurn({ userId: USER_ID, sessionId: SESSION_B, text: 'b' })
     push(SESSION_A, { type: 'text', text: 'A1' })
     await waitFor(() => sessionChunks(events, SESSION_A).length === 1)
 

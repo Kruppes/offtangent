@@ -17,6 +17,7 @@ import {
 } from './task-control.js'
 import type { TaskControlCaller } from './task-control.js'
 import { LEAN_LOCAL_PROFILE } from './lean-worker-profile.js'
+import { getGoal, listGoalRounds } from './goal-store.js'
 
 export interface TaskControlToolsOptions {
   taskRuntime: TaskRuntimeTaskBoundary
@@ -147,6 +148,67 @@ function recentEvents(db: Database, sessionId: string, limit: number): InspectEv
     .slice(-limit)
 }
 
+/** Max rounds listed in the goal audit of `get_task` (newest last). */
+const GOAL_AUDIT_MAX_ROUNDS = 10
+
+/**
+ * Goal mode audit (Spec v2 §5): per round verdict, check class, evaluator
+ * provider/model, data class, the field list sent to the evaluator, tokens
+ * and cost. Reasons/gaps are the redacted versions stored in `goal_rounds`.
+ */
+export function formatGoalAudit(db: Database, taskId: string): string[] {
+  const goal = getGoal(db, taskId)
+  if (!goal) return []
+  const out: string[] = []
+  out.push(`Goal: ${goal.state} | round ${goal.round} of ${goal.maxRounds}${goal.checkId ? ` | check ${goal.checkId}` : ' | no check'}${goal.budgetUsd !== null ? ` | budget $${goal.budgetUsd.toFixed(2)}` : ''}${goal.deadlineAt ? ` | deadline ${goal.deadlineAt}` : ''}`)
+  if (goal.worktree) out.push(`Goal worktree: ${goal.worktree}`)
+  if (goal.cancelRequested) out.push('Goal: cancel requested (ends at the next boundary)')
+  const rounds = listGoalRounds(db, taskId)
+  const pause = goalPauseLines(goal.state, rounds.find((r) => r.round === goal.round) ?? null)
+  if (pause.length) out.push(...pause)
+  const shown = rounds.slice(-GOAL_AUDIT_MAX_ROUNDS)
+  if (rounds.length > shown.length) out.push(`- (${rounds.length - shown.length} earlier rounds not shown)`)
+  for (const r of shown) {
+    const evaluator = r.evaluatorProvider || r.evaluatorModel
+      ? `evaluator ${r.evaluatorProvider ?? '?'} / ${r.evaluatorModel ?? '?'}`
+      : 'no evaluator call'
+    const sent = r.dataClass ? ` | data ${r.dataClass} | sent [${r.sentFields.join(', ')}]` : ''
+    const evalCost = r.evaluatorInputTokens + r.evaluatorOutputTokens > 0 || r.evaluatorCostUsd > 0
+      ? ` (evaluator ${r.evaluatorInputTokens + r.evaluatorOutputTokens} tokens, $${r.evaluatorCostUsd.toFixed(4)})`
+      : ''
+    out.push(`- R${r.round}: ${r.verdict ?? 'open'}${r.checkClass ? ` | check ${r.checkClass}` : ''} | ${evaluator}${sent} | ${r.inputTokens + r.outputTokens} tokens, $${r.costUsd.toFixed(4)}${evalCost}`)
+    if (r.reason) out.push(`  reason: ${truncate(r.reason, 200)}`)
+    if (r.gaps.length) out.push(`  gaps: ${r.gaps.map((g) => truncate(g, 120)).join(' · ')}`)
+  }
+  return out
+}
+
+/** Pause / stop explanation for the current goal state (shown in get_task). */
+function goalPauseLines(state: string, round: { externalActions: unknown; reason: string | null } | null): string[] {
+  if (state === 'effect_uncertain') {
+    const j = round?.externalActions as { entries?: Array<{ line?: unknown; class?: unknown }>; omitted?: unknown } | null | undefined
+    const entries = Array.isArray(j?.entries) ? j.entries : []
+    const unknown = entries.filter((e) => e.class === 'unknown')
+    const lines = [`Goal paused (effect_uncertain): ${unknown.length} effect(s) with unknown outcome; resume_task with a decision continues, nothing is repeated automatically.`]
+    for (const e of unknown.slice(0, 10)) lines.push(`  ? ${truncate(String(e.line ?? ''), 150)}`)
+    const others = entries.length - unknown.length
+    if (others > 0) lines.push(`  (${others} confirmed/pending effect(s) also recorded)`)
+    return lines
+  }
+  if (state === 'integrity_violation') return [`Goal stopped (integrity_violation): ${truncate(round?.reason ?? 'protected path or check definition changed', 200)}`]
+  if (state === 'blocked') return [`Goal blocked: ${truncate(round?.reason ?? 'needs a user decision', 200)}`]
+  return []
+}
+
+/** One-line goal state for list_tasks (empty when the task has no goal). */
+export function formatGoalListLine(db: Database, taskId: string): string {
+  let goal: ReturnType<typeof getGoal>
+  try { goal = getGoal(db, taskId) } catch { return '' }
+  if (!goal) return ''
+  const pause = goal.state === 'effect_uncertain' ? ' — paused, effect outcome unknown (see get_task)' : ''
+  return `\n  Goal: ${goal.state} | round ${goal.round}/${goal.maxRounds}${goal.cancelRequested ? ' | cancel requested' : ''}${pause}`
+}
+
 export function formatTaskInspection(
   db: Database,
   runtime: TaskRuntimeTaskBoundary,
@@ -177,6 +239,13 @@ export function formatTaskInspection(
     }
   } catch {
     // Accounting is informational; never fail the inspection over it.
+  }
+
+  try {
+    const goalLines = formatGoalAudit(db, task.id)
+    if (goalLines.length) lines.push(...goalLines)
+  } catch {
+    // Goal audit is informational; never fail the inspection over it.
   }
 
   if (task.resultSummary) {

@@ -66,9 +66,12 @@ export const FULL_SIDEBAR_MIN = 1280
  * so list + conversation keep their measure; the user can still unfold it as
  * an overlay. From 1280 px the stored mode applies as is.
  */
-export function effectiveSidebarMode(mode: SidebarMode, viewport: number): SidebarMode {
+export function effectiveSidebarMode(mode: SidebarMode, viewport: number, strandFocus = false): SidebarMode {
   if (viewport < TWO_COLUMN_MIN) return 'hidden'
-  if (mode === 'full' && viewport < FULL_SIDEBAR_MIN) return 'rail'
+  // An open strand is a reading surface: the labelled navigation folds to its
+  // icon rail and unfolds as an overlay on demand, so it never eats the width
+  // the conversation needs.
+  if (mode === 'full' && (strandFocus || viewport < FULL_SIDEBAR_MIN)) return 'rail'
   return mode
 }
 

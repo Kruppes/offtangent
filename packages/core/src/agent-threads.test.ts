@@ -23,7 +23,7 @@ const { runtimes, promptSnapshots } = vi.hoisted(() => ({
   /** agentId -> the one runtime of that persona (like the real AgentCore). */
   runtimes: new Map<string, { messages: FakeMessage[] }>(),
   /** Transcript the runtime held when a prompt started, per prompt. */
-  promptSnapshots: [] as Array<{ sessionId: string; history: string[] }>,
+  promptSnapshots: [] as Array<{ sessionId: string; history: string[]; text?: string }>,
 }))
 
 vi.mock('./memory.js', () => ({
@@ -52,7 +52,7 @@ vi.mock('./agent-runtime.js', () => ({
     runtimes.set(agentId, state)
     const runtime = {
       streamPrompt: vi.fn(async function* (text: string, sessionId: string): AsyncGenerator<ResponseChunk> {
-        promptSnapshots.push({ sessionId, history: state.messages.map(m => `${m.role}:${m.text}`) })
+        promptSnapshots.push({ sessionId, history: state.messages.map(m => `${m.role}:${m.text}`), text })
         state.messages.push({ role: 'user', text })
         state.messages.push({ role: 'assistant', text: `reply to ${text}` })
         yield { type: 'text', text: `reply to ${text}` }
@@ -147,6 +147,40 @@ describe('AgentCore thread transcripts', () => {
     expect(backInB).toContain('beta one')
     expect(backInB).not.toContain('alpha one')
     expect(backInB).not.toContain('alpha two')
+  })
+
+  it('review 2026-11-22, finding 7: two cold strands started in parallel each get their OWN continuity tail', async () => {
+    // The pending injection lives in one slot per (user, persona). It is safe
+    // with parallel strands only because a turn activates its strand and
+    // consumes the injection in one synchronous step (processUserMessage has
+    // no await between activateSession and consumeFactInjection). This test
+    // pins that: both cold strands start concurrently.
+    const sm = agent.getSessionManager()
+    const a = sm.createThread('1', 'main', 'A')
+    const b = sm.createThread('1', 'main', 'B')
+    const addMessage = (sessionId: string, role: string, content: string) => db.prepare(
+      'INSERT INTO chat_messages (session_id, user_id, role, content, agent_id) VALUES (?, ?, ?, ?, ?)',
+    ).run(sessionId, 1, role, content, 'main')
+    addMessage(a.id, 'user', 'alpha-tail question')
+    addMessage(a.id, 'assistant', 'alpha-tail answer')
+    addMessage(b.id, 'user', 'beta-tail question')
+    addMessage(b.id, 'assistant', 'beta-tail answer')
+
+    // Both turns start in the same tick and run concurrently (per-strand
+    // queues in AgentCore, per-strand chains in the TurnRunner).
+    await Promise.all([
+      drain(agent.sendMessage('1', 'alpha now', 'web', undefined, 'main', a.id)),
+      drain(agent.sendMessage('1', 'beta now', 'web', undefined, 'main', b.id)),
+    ])
+
+    const promptA = promptSnapshots.find(s => s.sessionId === a.id)?.text ?? ''
+    const promptB = promptSnapshots.find(s => s.sessionId === b.id)?.text ?? ''
+    expect(promptA).toContain('alpha-tail answer')
+    expect(promptA).not.toContain('beta-tail')
+    expect(promptB).toContain('beta-tail answer')
+    expect(promptB).not.toContain('alpha-tail')
+    // Nothing is left over for a later turn of either strand.
+    expect(sm.consumeFactInjection('1', 'main')).toBeNull()
   })
 
   it('parks B while a task result runs in A, then restores B without task context', async () => {

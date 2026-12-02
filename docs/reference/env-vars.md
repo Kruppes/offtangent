@@ -22,6 +22,8 @@ These three must be set for any non-development deployment.
 | `PORT` | `3000` | Port the backend listens on inside the container. |
 | `HOST_PORT` | `3000` | (Compose-only) Host-side port mapped to the container's `3000`. Set this if `3000` is already taken on the host. |
 | `MEM_LIMIT` | `0` (no limit) | (Compose-only) Memory cap for the container, e.g. `8g`. The agent runs test suites and headless browsers in the same container as the server; with a cap, a runaway process is OOM-killed inside the container instead of starving the host. Leave room for the server (~400 MB) above what a task needs. |
+| `DB_READ_WORKERS` | `2` | Number of reader processes that run searches (chat history, message and strand search, memory vectors, the tool call log) beside the server. A search no longer holds the server while it runs, and one that exceeds its time budget is killed. `0` runs searches inside the server process again. Maximum `8`; each reader uses up to ~100 MB. |
+| `EVENT_LOOP_WATCHDOG` | _(on)_ | When the server stops responding for five seconds, a watchdog thread writes the call stack of the stuck code to the container log (`[event-loop] blocked for …`). Function names and file positions only. Set `0` to turn it off. |
 | `PUBLIC_BASE_URL` | _(unset; falls back to the request host)_ | Public origin of this instance, e.g. `https://instance.example`. Connector OAuth redirect URIs are derived from it ([Connectors](../concepts/connectors)) and must be registered verbatim at the provider, so set it on any deployment behind a proxy. |
 
 ## Storage
@@ -37,6 +39,17 @@ show paths written there. Without it, paths outside the built-in roots are
 withheld. A root containing traversal segments, control characters or fewer
 than two path components is ignored. Treat this opt-in as a disclosure policy:
 the root and short paths below it may be shown in task summaries.
+
+Mail attachments (`email_send`) must be workspace paths. A path that leads out of
+the workspace through a symlink is refused, unless it resolves into one of the
+roots in `EMAIL_ATTACHMENT_EXTRA_ROOTS` (colon-separated absolute paths, e.g.
+`/mnt/share/workspace` when projects live on a share and are symlinked into the
+workspace). The path itself must still start in the workspace; the filesystem
+root, relative entries and entries with `.`/`..` segments are ignored. Files must
+be regular files; FIFOs, devices and directories are refused. Attachments of a
+held mail are frozen when the mail is held and limited to
+`EMAIL_APPROVAL_MAX_ATTACHMENT_MB` per file (default 25) and
+`EMAIL_APPROVAL_MAX_TOTAL_ATTACHMENTS_MB` per mail (default 50).
 
 ## Uploads / attachments
 
@@ -72,7 +85,7 @@ Any file type may be attached — there is no MIME whitelist. What is capped is 
 | `ARTIFACT_ORIGIN` | _(unset)_ | Absolute origin prefixed onto the artifact `contentUrl`. Set it when artifacts are served from a dedicated host, which adds a real cross-origin boundary on top of the opaque origin the CSP already enforces. |
 | `ARTIFACT_TOKEN_SECRET` | _(falls back to `JWT_SECRET`)_ | Signing key for the short-lived artifact content capability tokens. Domain-separated from the JWT key, so an artifact token never verifies as an access token. |
 | `GITHUB_TOKEN` | _(unset)_ | When set, used as `Authorization: token <value>` for skill downloads from GitHub (avoids unauthenticated rate limits when installing many skills from public repos). |
-| `AXIOM_TURN_CONCURRENCY` | `3` | How many agent turns may run at the same time across all personas. Queues are per persona (2026-09-19), so this is the only global cap left; values below 1 or non-numeric fall back to the default. |
+| `AXIOM_TURN_CONCURRENCY` | `3` | How many agent turns may run at the same time across all personas and strands. Queues are per strand (2026-11-22): one strand runs its turns one after another, separate strands run in parallel, so this is the only global cap left (a turn without an explicit strand id still waits for every strand of its persona); values below 1 or non-numeric fall back to the default. |
 | `AXIOM_QUEUE_TURN_MAX_MS` | `1800000` (30 min) | Idle window of the queue watchdog: a turn that produces NO output for this long is abandoned and its queue slot (and concurrency slot) is released. Not a total-runtime cap. |
 | `KIMI_CODING_CLI_HEADERS` | _(unset = off)_ | Only for `kimi-coding-oauth`. `1`/`true` adds a minimal client identity (`User-Agent: kimi-code-cli/<version>`, `X-Msh-Platform`, `X-Msh-Version`) to Kimi Code requests, in case the endpoint starts rejecting requests without it. Never sends device name, device model, OS version or device id. See [Kimi Code with OAuth](../guide/models#kimi-code-with-oauth-kimi-coding-oauth). |
 | `AXIOM_PROJECT_DIR` | _(auto-detected)_ | Overrides the resolved repo root for `getDocsPath()`/`getReadmePath()`/`getAgentDocsPath()`. Only needed for unusual deployments where source files don't live next to the running code (e.g. read-only image overlays). |

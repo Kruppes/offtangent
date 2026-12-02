@@ -139,6 +139,27 @@ describe('manual turn retry', () => {
     expect(retryTurn).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses the retry of a safety refusal, also for a stale button (operator decision 2026-11-22)', () => {
+    seedSession()
+    insertMessage('user', 'What is the weather?')
+    const errorId = insertMessage('system', '\u274C refused', JSON.stringify(
+      buildTurnErrorMetadata({
+        cause: 'refusal',
+        error: 'refused',
+        attempts: 0,
+        retryable: false,
+        occurredAt: new Date().toISOString(),
+        retryActionId: newTurnRetryActionId(),
+      }),
+    ))
+    const { runner, retryTurn } = fakeRunner()
+
+    const outcome = createTurnRetryService({ db, runner }).retry(errorId)
+
+    expect(outcome).toEqual({ ok: false, resolution: TURN_RETRY_RESOLUTIONS.refusal })
+    expect(retryTurn).not.toHaveBeenCalled()
+  })
+
   it('refuses the retry when the session ended', () => {
     seedSession(SESSION_ID, '2026-01-01T10:00:00.000Z')
     const errorId = seedFailedTurn()

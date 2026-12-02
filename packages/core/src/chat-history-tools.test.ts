@@ -391,7 +391,7 @@ describe('read_chat_history tool', () => {
       expect(text).toContain('no-match-xyz')
     })
 
-    it('matches tool call input/output via LIKE fallback', async () => {
+    it('matches tool call input/output via the tool call index', async () => {
       // Insert a tool call whose input contains a unique string NOT present in any chat_message content
       db.prepare(
         'INSERT INTO tool_calls (session_id, tool_name, input, output, timestamp) VALUES (?, ?, ?, ?, ?)'
@@ -406,6 +406,46 @@ describe('read_chat_history tool', () => {
       expect(details.total).toBe(4)
       expect(text).toContain('Hello, how are you?')
       expect(text).not.toContain('secret-page-xyz')
+    })
+
+    it('looks messages up from the match set instead of joining every message against it', async () => {
+      // Joined the other way round, a query matching many messages cost
+      // (messages x matches) row visits and held the server for minutes.
+      const plans: string[][] = []
+      const prepare = db.prepare.bind(db)
+      db.prepare = ((sql: string) => {
+        const statement = prepare(sql)
+        if (!sql.includes('FROM hits')) return statement
+        return new Proxy(statement, {
+          get(target, prop) {
+            if (prop !== 'all' && prop !== 'get') return Reflect.get(target, prop, target)
+            return (...args: unknown[]) => {
+              plans.push((prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map(r => r.detail))
+              return (target[prop as 'all'] as (...a: unknown[]) => unknown).apply(target, args)
+            }
+          },
+        })
+      }) as typeof db.prepare
+
+      const result = await tool.execute('tc-1', { query: 'Hello OR weather' })
+      expect(getDetails(result).total).toBeGreaterThan(0)
+      expect(plans).toHaveLength(2)
+      for (const plan of plans) {
+        expect(plan.some(step => /^SEARCH cm USING INTEGER PRIMARY KEY/.test(step))).toBe(true)
+        expect(plan.some(step => /^SCAN cm\b/.test(step))).toBe(false)
+      }
+    })
+
+    it('applies boolean operators to tool calls as well', async () => {
+      db.prepare(
+        'INSERT INTO tool_calls (session_id, tool_name, input, output, timestamp) VALUES (?, ?, ?, ?, ?)'
+      ).run('session-1-abc', 'shell', '{"command":"systemctl status gatewayd"}', 'active (running)', '2025-04-04 10:00:40')
+
+      const hit = await tool.execute('tc-1', { query: 'nomatchtoken OR gatewayd' })
+      expect(getDetails(hit).total).toBe(4)
+
+      const miss = await tool.execute('tc-1', { query: 'nomatchtoken AND gatewayd' })
+      expect(getDetails(miss).total).toBe(0)
     })
 
     it('sanitizes punctuation-heavy plain-text queries before sending them to FTS', async () => {

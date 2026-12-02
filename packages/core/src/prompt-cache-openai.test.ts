@@ -115,7 +115,12 @@ describe('buildStreamFn forwards the session id to Responses models', () => {
 
     const [, ctx, opts] = fakeStream.mock.calls[0]!
     expect(ctx.systemPrompt).toBe('STABLE\n\nVOLATILE')
-    expect(opts).toEqual({ reasoning: 'high', sessionId: SESSION })
+    // Responses/Codex requests also get the safety-filter observers (review
+    // R2, blocker 4): an SSE `fetch` wrapper and an `onProviderStreamEvent` hook.
+    const { fetch: observedFetch, onProviderStreamEvent, ...rest } = opts
+    expect(rest).toEqual({ reasoning: 'high', sessionId: SESSION })
+    expect(typeof observedFetch).toBe('function')
+    expect(typeof onProviderStreamEvent).toBe('function')
   })
 
   it('reads the session id per call (one runtime serves many strands)', async () => {
@@ -133,11 +138,23 @@ describe('buildStreamFn forwards the session id to Responses models', () => {
 
   it('keeps openai-completions requests identical even with a session id available', async () => {
     const fakeStream = vi.fn().mockReturnValue({ ok: true })
-    const fn = buildStreamFn({}, fakeStream as never, { getSessionId: () => SESSION, settings: SETTINGS })
+    const fn = buildStreamFn({}, fakeStream as never, {
+      getSessionId: () => SESSION, settings: SETTINGS, loadRetryPolicy: () => ({ enabled: true, maxRetries: 3 }),
+    })
     const callerOpts = { temperature: 0.4 }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await fn(completionsModel as any, { systemPrompt: 'plain', messages: [] } as any, callerOpts as any)
-    expect(fakeStream.mock.calls[0]![2]).toBe(callerOpts)
+    // Only the transport retry options are added (pi-ai retryProviderRequest
+    // budget + delay cap, and the retry-guard fetch); no session id / cache
+    // key reaches a completions request, and the caller's object is not
+    // mutated.
+    const opts = fakeStream.mock.calls[0]![2]
+    const { maxRetries, maxRetryDelayMs, fetch: guardFetch, ...rest } = opts
+    expect(rest).toEqual({ temperature: 0.4 })
+    expect(typeof maxRetries).toBe('number')
+    expect(maxRetryDelayMs).toBe(20_000)
+    expect(typeof guardFetch).toBe('function')
+    expect(callerOpts).toEqual({ temperature: 0.4 })
   })
 })
 

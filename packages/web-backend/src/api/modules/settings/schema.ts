@@ -1,4 +1,7 @@
 import {
+  validateGoalEvaluatorSettings,
+  validateGoalDefaultsSettings,
+  normalizeGoalPrivateEvaluation,
   CAPTURE_DEFAULT_AGENT_AUTO,
   CAPTURE_STRAND_TITLE_MAX_LENGTH,
   CAPTURE_STYLE_HINT_MAX_LENGTH,
@@ -408,6 +411,27 @@ export function mergeTasks(
     }
 
     existing.verification = existingVerification
+  }
+
+  // Goal mode evaluator (Spec v2 §5). `evaluatorProviderId` is refused: the
+  // evaluator always runs on the task's own provider (operator decision 2026-11-20).
+  if (tasks.goal !== undefined) {
+    if (typeof tasks.goal !== 'object' || tasks.goal === null || Array.isArray(tasks.goal)) {
+      return { error: 'tasks.goal must be an object' }
+    }
+    const goal = tasks.goal as Record<string, unknown>
+    const err = validateGoalEvaluatorSettings(goal)
+    if (err) return { error: err }
+    const defaultsErr = validateGoalDefaultsSettings(goal)
+    if (defaultsErr) return { error: defaultsErr }
+    const existingGoal = (existing.goal ?? {}) as Record<string, unknown>
+    if (goal.privateEvaluation !== undefined) existingGoal.privateEvaluation = normalizeGoalPrivateEvaluation(goal.privateEvaluation)
+    // Owner overrides of the goal defaults; `null` clears an override (constant default again).
+    for (const k of ['defaultBudgetUsd', 'defaultBudgetUsdCron', 'defaultMaxRounds', 'maxConcurrentChecks'] as const) {
+      if (goal[k] === null) delete existingGoal[k]
+      else if (goal[k] !== undefined) existingGoal[k] = goal[k]
+    }
+    existing.goal = existingGoal
   }
 
   // Legacy flat key — preserved so existing PATCH callers that still send
@@ -934,6 +958,16 @@ export function mergeRetry(
     const err = validateIntegerRange(retry.baseDelayMs, 'retry.baseDelayMs', 100, 60000)
     if (err) return { error: err, changed: false }
     existing.baseDelayMs = retry.baseDelayMs
+  }
+
+  // Optional, file-level setting (no UI yet): null clears it back to the
+  // provider-dependent default (4 local / 2 cloud).
+  if (retry.taskTransportRetries === null) {
+    delete existing.taskTransportRetries
+  } else if (retry.taskTransportRetries !== undefined) {
+    const err = validateIntegerRange(retry.taskTransportRetries, 'retry.taskTransportRetries', 0, 4)
+    if (err) return { error: err, changed: false }
+    existing.taskTransportRetries = retry.taskTransportRetries
   }
 
   settingsRaw.retry = existing

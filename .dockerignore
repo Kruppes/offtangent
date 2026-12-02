@@ -52,3 +52,5 @@ docker-compose.override.yml
 # We ONLY keep data/skills_agent — the Dockerfile copies it to
 # /app/skills_agent_defaults to seed built-in skills on first run.
 .data/
+
+goal-checks

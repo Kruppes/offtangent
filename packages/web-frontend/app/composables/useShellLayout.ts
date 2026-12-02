@@ -32,8 +32,10 @@ export function useShellLayout() {
   const isMobile = computed(() => width.value < 768)
   /** The stored choice of the user. */
   const sidebarMode = computed<SidebarMode>(() => sidebar.value.mode)
+  /** True while a strand is open: the strand page reads as a focus surface (see `effectiveSidebarMode`). */
+  const strandFocus = useState<boolean>('shell-strand-focus', () => false)
   /** What is drawn at this width (see `effectiveSidebarMode`). */
-  const effectiveMode = computed<SidebarMode>(() => effectiveSidebarMode(sidebar.value.mode, width.value))
+  const effectiveMode = computed<SidebarMode>(() => effectiveSidebarMode(sidebar.value.mode, width.value, strandFocus.value))
   /** Width the sidebar takes from the page (the mobile drawer floats, 0). */
   const sidebarWidth = computed(() => SIDEBAR_WIDTH[effectiveMode.value])
   const tier = computed(() => columnTier(width.value))
@@ -46,6 +48,9 @@ export function useShellLayout() {
     effectiveMode,
     sidebarWidth,
     tier,
+    strandFocus,
+    /** Strand list as a drawer over an open strand (see `pages/strands.vue`). */
+    listDrawer: useState<boolean>('shell-strand-list-drawer', () => false),
     contextPlacement: placement,
     setSidebarMode(mode: SidebarMode) { sidebar.value = setSidebarMode(sidebar.value, mode) },
     toggleSidebarCompact() { sidebar.value = toggleSidebarCompact(sidebar.value) },

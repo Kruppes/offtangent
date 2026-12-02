@@ -72,6 +72,8 @@ describe('voice note metadata', () => {
   it('builds tokenised upload urls', () => {
     expect(uploadSrc('https://ot.example', note.url, 'jwt')).toBe('https://ot.example/api/uploads/2026/01/01/abc-voice.wav?token=jwt')
     expect(uploadSrc('', note.url, null, true)).toBe('/api/uploads/2026/01/01/abc-voice.wav?download=1')
+    // A path that already carries a query (a signed link) gets `&`, never a second `?`.
+    expect(uploadSrc('', '/api/email/sent-log/l/attachments/0?t=sig', null, true)).toBe('/api/email/sent-log/l/attachments/0?t=sig&download=1')
   })
 })
 

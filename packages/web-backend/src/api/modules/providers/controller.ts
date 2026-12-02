@@ -116,8 +116,12 @@ export function createProvidersController(options: ProvidersRouterOptions = {}):
 
     async getLiveModels(req, res) {
       try {
-        const models = await service.getLiveModels(String(req.params.id ?? ''))
-        res.json({ models })
+        const id = String(req.params.id ?? '')
+        const models = await service.getLiveModels(id)
+        // Warnings and filtered-out ids of the last live run (E3/E5); empty
+        // for providers without a live list.
+        const { warnings, rejected } = service.getLiveModelStatus(id)
+        res.json({ models, warnings, rejected })
       } catch (err) {
         if (err instanceof ProvidersNotFoundError) {
           res.status(404).json({ error: err.message })

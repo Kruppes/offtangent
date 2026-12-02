@@ -26,7 +26,7 @@ const SITES: Array<[file: string, carrier: RegExp]> = [
 /** Pressed toggles that switch a view: in forced-colors mode the filled or tinted
  * surface is replaced, so the pressed one also carries the bottom border marker. */
 const PRESSED: Array<[file: string, carrier: RegExp]> = [
-  ['../features/strands/StrandList.vue', /state\.sort === sort \? 'selected-marker-bottom/],
+  ['../features/strands/StrandList.vue', /desired\.sort === sort \? 'selected-marker-bottom/],
   ['../features/projects/ProjectsView.vue', /:aria-pressed="!archived"[^>]*!archived \? 'selected-marker-bottom'[\s\S]*:aria-pressed="archived"[^>]*archived \? 'selected-marker-bottom'/],
   ['../pages/strands/[id].vue', /contextOpen \? 'selected-marker-bottom/],
 ]

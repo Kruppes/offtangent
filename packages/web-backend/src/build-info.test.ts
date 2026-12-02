@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { buildShaField, normalizeBuildSha } from './build-info.js'
+import { readFileSync } from 'node:fs'
+import { appVersion, buildShaField, normalizeBuildSha } from './build-info.js'
 
 describe('build info', () => {
   it('normalizes a valid commit to 7 hex chars', () => {
@@ -15,5 +16,10 @@ describe('build info', () => {
     expect(buildShaField({ GIT_SHA: 'abcdef0123456789' })).toEqual({ buildSha: 'abcdef0' })
     expect(buildShaField({})).toEqual({})
     expect(buildShaField({ GIT_SHA: 'not-a-sha' })).toEqual({})
+  })
+  it('reports the version of the package it was built from', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
+    expect(appVersion()).toBe(pkg.version)
+    expect(appVersion()).toMatch(/^\d+\.\d+\.\d+/)
   })
 })

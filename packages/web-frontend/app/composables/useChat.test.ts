@@ -210,6 +210,10 @@ describe('buildTurnRetryAction', () => {
     expect(buildTurnRetryAction(turnError(), 'boom')).toBeUndefined()
     expect(buildTurnRetryAction(turnError({ messageId: undefined, retryActionId: 'x' }), 'boom')).toBeUndefined()
   })
+
+  it('never offers Retry for a safety refusal, even with an action id (operator decision 2026-11-22)', () => {
+    expect(buildTurnRetryAction(turnError({ cause: 'refusal', retryable: false, retryActionId: 'turn-retry-9' }), 'boom')).toBeUndefined()
+  })
 })
 
 describe('turnErrorFromHistoryMetadata', () => {
@@ -237,6 +241,11 @@ describe('turnErrorFromHistoryMetadata', () => {
     expect(turnErrorFromHistoryMetadata({ kind: 'provider_stall' }, 1)).toBeNull()
     expect(turnErrorFromHistoryMetadata({}, 1)).toBeNull()
     expect(turnErrorFromHistoryMetadata(null, 1)).toBeNull()
+  })
+
+  it('keeps the refusal cause of a safety-filter row', () => {
+    const info = turnErrorFromHistoryMetadata({ kind: 'turn_error', cause: 'refusal', error: 'notice', attempts: 0, retryable: false }, 4)
+    expect(info).toMatchObject({ cause: 'refusal', retryable: false })
   })
 
   it('falls back to a non-retryable cause for unknown values', () => {
@@ -989,6 +998,28 @@ describe('useChat thread binding', () => {
     expect(chat.messages.value.map(m => m.content)).toEqual(['question', 'partial'])
     expect(chat.isStreaming.value).toBe(true)
   })
+
+  it('review 2026-11-22 round 2 (reviewer test): multiple replays on one socket isolate the bound strand', async () => {
+    apiResponder = () => ({ messages: [historyRow(1, 'user', 'original A')] })
+    const chat = useChat()
+    await chat.openThread('sess-a', 'coder')
+    chat.connect()
+    receive({ type: 'turn_replay_start', sessionId: 'sess-a', agentId: 'coder' })
+    receive({ type: 'text', text: 'partial A', sessionId: 'sess-a', agentId: 'coder' })
+    receive({ type: 'turn_replay_end', sessionId: 'sess-a', agentId: 'coder' })
+    const before = chat.messages.value.map(m => m.content)
+    const progressA = chat.turnProgress.value['sess-a']
+    expect(chat.isStreaming.value).toBe(true)
+    receive({ type: 'turn_replay_start', sessionId: 'sess-b', agentId: 'coder' })
+    receive({ type: 'text', text: 'B answer', sessionId: 'sess-b', agentId: 'coder' })
+    receive({ type: 'done', sessionId: 'sess-b', agentId: 'coder' })
+    receive({ type: 'turn_replay_end', sessionId: 'sess-b', agentId: 'coder' })
+    expect(chat.messages.value.map(m => m.content)).toEqual(before)
+    expect(chat.isStreaming.value).toBe(true)
+    expect(chat.turnProgress.value['sess-a']).toBe(progressA)
+    expect(chat.turnProgress.value['sess-b']?.phase).toBe('done')
+  })
+
 
   it('makes a card answerable on done itself, before the history catch-up (S0-B/QW2)', async () => {
     let release!: (value: unknown) => void

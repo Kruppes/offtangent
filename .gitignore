@@ -52,3 +52,6 @@ docker-compose.override.yml
 # Gate output belongs in the pull request, not in the tree
 .merge-notes/
 *.log
+
+# Goal mode: host-approved check definitions (bind-mounted read-only, never in git or the image)
+/goal-checks/

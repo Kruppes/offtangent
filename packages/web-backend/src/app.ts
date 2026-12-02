@@ -2,7 +2,7 @@ import { createHaRelayRouter, HA_RELAY_MOUNT } from './integrations/ha-relay.js'
 import { createHomeAssistantMqttRouter } from './integrations/home-assistant-mqtt/route.js'
 import type { HomeAssistantMqttService } from './integrations/home-assistant-mqtt/service.js'
 import path from 'node:path'
-import { buildShaField } from './build-info.js'
+import { appVersion, buildShaField } from './build-info.js'
 import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import express from 'express'
@@ -204,7 +204,7 @@ export function createApp(options?: AppOptions): express.Express {
     res.json({
       status: 'ok',
       uptime: uptimeSeconds,
-      version: '0.1.0',
+      version: appVersion(),
       timestamp: new Date().toISOString(),
       // W6b, additive: short build commit, only when the image knows it.
       ...buildShaField(),

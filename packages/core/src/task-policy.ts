@@ -19,7 +19,7 @@
  *    with a profile the tier model is picked inside that provider.
  *  - `xhigh` is never chosen automatically. The highest automatic level is
  *    `high`; `xhigh` must be requested explicitly with a `model_reason`.
- *  - Exception models (the top "astra"/"fable" lines) are never chosen
+ *  - Exception models (the top "astra"/"fable"/"mythos" lines) are never chosen
  *    automatically. An explicit model pin, an explicit provider whose default
  *    is such a model, and a default chain that lands on one all need a
  *    `model_reason`. A sub-task inheriting its parent's model without a
@@ -73,7 +73,11 @@ export const TASK_POLICY_MATRIX: Readonly<Record<TaskPolicyKind, Readonly<Record
   research: {
     low: { tier: 'standard', thinking: 'low' },
     medium: { tier: 'standard', thinking: 'medium' },
-    high: { tier: 'strong', thinking: 'medium' },
+    // Loop paket 1 / B2: long unattended research at difficulty high runs
+    // with effort high (was medium). pi-ai maps level `high` to Anthropic
+    // effort "high" for Opus 5.5 and Fable 5.2 (catalog thinkingLevelMap /
+    // mapThinkingLevelToEffort). Low and medium stay unchanged.
+    high: { tier: 'strong', thinking: 'high' },
   },
   review: {
     low: { tier: 'standard', thinking: 'low' },
@@ -136,11 +140,11 @@ export function taskModelFamily(provider: Pick<ProviderConfig, 'providerType'> |
 
 /**
  * Exception models: the top lines that are only used on an explicit, reasoned
- * request. Matched on whole id segments, so `gpt-6-astra` and `claude-fable-5-1`
- * hit while an unrelated id that merely contains the letters does not.
+ * request. Matched on whole id segments, so `gpt-6-astra`, `claude-fable-5-1`
+ * and `claude-mythos-5-2` hit while an unrelated id that merely contains the letters does not.
  */
 export function isTaskPolicyExceptionModel(modelId: string): boolean {
-  return /(^|[-_.:/])(astra|fable)([-_.:/]|$)/i.test(modelId)
+  return /(^|[-_.:/])(astra|fable|mythos)([-_.:/]|$)/i.test(modelId)
 }
 
 export interface TaskProfile {

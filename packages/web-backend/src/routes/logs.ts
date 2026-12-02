@@ -4,7 +4,9 @@ import { queryToolCalls, getToolCallById, getDistinctToolNames } from '@axiom/co
 import { jwtMiddleware } from '../auth.js'
 import type { AuthenticatedRequest } from '../auth.js'
 
-function truncate(str: string | null | undefined, maxLen: number = 200): string {
+const PREVIEW_CHARS = 200
+
+function truncate(str: string | null | undefined, maxLen: number = PREVIEW_CHARS): string {
   if (!str) return ''
   return str.length > maxLen ? str.slice(0, maxLen) + '…' : str
 }
@@ -26,7 +28,7 @@ export function createLogsRouter(db: Database): Router {
    * GET /api/logs
    * Paginated, filterable tool call log
    */
-  router.get('/', (req: AuthenticatedRequest, res) => {
+  router.get('/', async (req: AuthenticatedRequest, res) => {
     const page = Math.max(1, parseInt(req.query.page as string) || 1)
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 50))
 
@@ -38,7 +40,8 @@ export function createLogsRouter(db: Database): Router {
       ? (rawSessionType as 'main' | 'task')
       : undefined
 
-    const result = queryToolCalls(db, {
+    const result = await queryToolCalls(db, {
+      previewChars: PREVIEW_CHARS,
       sessionId: req.query.session_id as string | undefined,
       toolName: req.query.tool_name as string | undefined,
       search: req.query.search as string | undefined,

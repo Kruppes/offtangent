@@ -323,6 +323,42 @@ describe('S1-D TurnRunner.submitUserMessage', () => {
     const idB = userRow('zwei')
     const b = runner.submitUserMessage({ ...base, text: 'zwei', messageId: idB })
     expect(a.mode).toBe('steered')
+    // `base` names no strand (legacy client): the unsettled placeholder of
+    // "eins" would run as a persona barrier if its steer fell back, so the
+    // runner refuses the second steer itself before asking the agent
+    // (review 2026-11-22 round 2, finding A). The strand variant below still
+    // reaches the agent's single steer slot.
+    expect(b).toMatchObject({ mode: 'queued', reason: 'turn_queued' })
+    expect(meta(db, idB)).toMatchObject({ queued: true })
+    expect(meta(db, idB).steer).toBeUndefined()
+    // A third message never overtakes the queued one, even with a free slot.
+    taken = false
+    const c = runner.submitUserMessage({ ...base, text: 'drei', messageId: userRow('drei') })
+    expect(c).toMatchObject({ mode: 'queued', reason: 'turn_queued' })
+    agent.release!()
+    await until(() => agent.sent.length === 2)
+    agent.release!()
+    await until(() => agent.sent.length === 3)
+    agent.release!()
+    await until(() => !runner.hasActiveTurn(1))
+    expect(agent.sent).toEqual(['Start', 'zwei', 'drei'])
+  })
+
+  it('two messages in the same batch of a named strand: first steer, second queued as its own turn (agent slot taken)', async () => {
+    const { db, agent, runner, userRow } = runnerSetup()
+    const base = { userId: 1, sessionId: 's-run', explicitSessionId: 's-run', agentId: 'main', source: 'web' }
+    runner.submitUserMessage({ ...base, text: 'Start', messageId: userRow('Start') })
+    await until(() => agent.release !== null)
+    let taken = false
+    agent.nextOffer = () => {
+      if (taken) return { accepted: false, reason: 'slot_taken' }
+      taken = true
+      return { accepted: true, settled: Promise.resolve(true) }
+    }
+    const a = runner.submitUserMessage({ ...base, text: 'eins', messageId: userRow('eins') })
+    const idB = userRow('zwei')
+    const b = runner.submitUserMessage({ ...base, text: 'zwei', messageId: idB })
+    expect(a.mode).toBe('steered')
     expect(b).toMatchObject({ mode: 'queued', reason: 'slot_taken' })
     expect(meta(db, idB)).toMatchObject({ queued: true })
     expect(meta(db, idB).steer).toBeUndefined()
